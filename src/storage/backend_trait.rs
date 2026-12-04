@@ -10,6 +10,7 @@ use crate::analytics_api::{
     AnalyticsQuery, CostOptimization, CrossAppSummary, EfficiencyAnalysis, PerformanceTrend,
     ResourceHog, ResourceUsageSummary, TaskDistribution,
 };
+use crate::otlp::{OtelLogQuery, OtelMetricQuery, OtelSpanQuery, OtelWriteBatch};
 
 /// Storage backend types supported by the system
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +67,34 @@ pub trait AnalyticalStorageBackend {
     /// Optional: Backend-specific operations
     async fn execute_custom_query(&self, _query: &str) -> Result<Vec<Value>> {
         // Default implementation returns empty result
+        Ok(vec![])
+    }
+
+    async fn insert_otel_batch(&self, _batch: OtelWriteBatch) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_application_jobs(&self, _app_id: &str) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+
+    async fn get_application_stages(&self, _app_id: &str) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+
+    async fn get_otel_spans(&self, _app_id: &str, _query: &OtelSpanQuery) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+
+    async fn get_otel_metrics(
+        &self,
+        _app_id: &str,
+        _query: &OtelMetricQuery,
+    ) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+
+    async fn get_otel_logs(&self, _app_id: &str, _query: &OtelLogQuery) -> Result<Vec<Value>> {
         Ok(vec![])
     }
 }

@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             s3: None,
             circuit_breaker: None, // Disabled for simple example
         },
+        ..Default::default()
     };
 
     println!("Starting Spark History Server example...");

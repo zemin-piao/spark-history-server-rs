@@ -13,13 +13,22 @@ use tracing::{error, info};
 use crate::analytics_api;
 use crate::dashboard;
 use crate::models::{ApplicationInfo, ApplicationStatus, VersionInfo};
+use crate::otlp::{otlp_http_router, OtelLogQuery, OtelMetricQuery, OtelSpanQuery, OtlpIngestor};
 use crate::storage::HistoryProvider;
 
 /// Create the main application router
 pub async fn create_app(history_provider: HistoryProvider) -> anyhow::Result<Router> {
+    create_app_with_otlp(history_provider, None).await
+}
+
+/// Create the main application router with optional OTLP/HTTP ingestion routes
+pub async fn create_app_with_otlp(
+    history_provider: HistoryProvider,
+    otlp_ingestor: Option<OtlpIngestor>,
+) -> anyhow::Result<Router> {
     info!("Setting up API routes");
 
-    let app = Router::new()
+    let mut app = Router::new()
         // API v1 routes
         .route("/api/v1/applications", get(list_applications))
         .route("/api/v1/applications/:app_id", get(get_application))
@@ -43,6 +52,18 @@ pub async fn create_app(history_provider: HistoryProvider) -> anyhow::Result<Rou
             "/api/v1/applications/:app_id/environment",
             get(get_application_environment),
         )
+        .route(
+            "/api/v1/applications/:app_id/otel/spans",
+            get(get_application_otel_spans),
+        )
+        .route(
+            "/api/v1/applications/:app_id/otel/metrics",
+            get(get_application_otel_metrics),
+        )
+        .route(
+            "/api/v1/applications/:app_id/otel/logs",
+            get(get_application_otel_logs),
+        )
         .route("/api/v1/version", get(get_version))
         // Health check endpoint
         .route("/health", get(health_check))
@@ -50,10 +71,15 @@ pub async fn create_app(history_provider: HistoryProvider) -> anyhow::Result<Rou
         .nest("/api/v1", analytics_api::analytics_router())
         // Add dashboard routes (web UI)
         .nest("/", dashboard::dashboard_router())
-        // Add middleware
-        .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
         .with_state(history_provider);
+
+    if let Some(ingestor) = otlp_ingestor {
+        app = app.merge(otlp_http_router(ingestor));
+    }
+
+    let app = app
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive());
 
     Ok(app)
 }
@@ -81,7 +107,7 @@ async fn list_applications(
     info!("GET /api/v1/applications - params: {:?}", params);
 
     // Parse status filter
-    let _status_filter = params.status.as_ref().and_then(|s| {
+    let status_filter: Option<Vec<ApplicationStatus>> = params.status.as_ref().map(|s| {
         s.split(',')
             .filter_map(|status| match status.trim().to_uppercase().as_str() {
                 "RUNNING" => Some(ApplicationStatus::Running),
@@ -89,24 +115,69 @@ async fn list_applications(
                 _ => None,
             })
             .collect::<Vec<_>>()
-            .into()
     });
 
     // Parse date filters
-    let _min_date = parse_date_param(params.min_date.as_deref());
-    let _max_date = parse_date_param(params.max_date.as_deref());
-    let _min_end_date = parse_date_param(params.min_end_date.as_deref());
-    let _max_end_date = parse_date_param(params.max_end_date.as_deref());
+    let min_date = parse_date_param(params.min_date.as_deref());
+    let max_date = parse_date_param(params.max_date.as_deref());
+    let min_end_date = parse_date_param(params.min_end_date.as_deref());
+    let max_end_date = parse_date_param(params.max_end_date.as_deref());
 
-    match provider.get_applications(params.limit).await {
+    match provider.get_applications(None).await {
         Ok(applications) => {
-            info!("Returning {} applications", applications.len());
             let apps: Result<Vec<ApplicationInfo>, _> = applications
                 .into_iter()
                 .map(serde_json::from_value)
                 .collect();
             match apps {
-                Ok(apps) => Ok(Json(apps)),
+                Ok(mut apps) => {
+                    apps.retain(|app| {
+                        let Some(attempt) = app.attempts.first() else {
+                            return status_filter.is_none()
+                                && min_date.is_none()
+                                && max_date.is_none()
+                                && min_end_date.is_none()
+                                && max_end_date.is_none();
+                        };
+                        if let Some(ref statuses) = status_filter {
+                            if !statuses.is_empty() {
+                                let app_status = if attempt.completed {
+                                    ApplicationStatus::Completed
+                                } else {
+                                    ApplicationStatus::Running
+                                };
+                                if !statuses.contains(&app_status) {
+                                    return false;
+                                }
+                            }
+                        }
+                        if let Some(min_dt) = min_date {
+                            if attempt.start_time < min_dt {
+                                return false;
+                            }
+                        }
+                        if let Some(max_dt) = max_date {
+                            if attempt.start_time > max_dt {
+                                return false;
+                            }
+                        }
+                        if let Some(min_end) = min_end_date {
+                            if attempt.end_time < min_end {
+                                return false;
+                            }
+                        }
+                        if let Some(max_end) = max_end_date {
+                            if attempt.end_time > max_end {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    let max_limit = params.limit.unwrap_or(1000).min(10_000);
+                    apps.truncate(max_limit);
+                    info!("Returning {} applications", apps.len());
+                    Ok(Json(apps))
+                }
                 Err(e) => {
                     error!("Failed to deserialize applications: {}", e);
                     Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -149,13 +220,20 @@ async fn get_application(
     }
 }
 
-/// Get jobs for a specific application (placeholder)
+/// Get jobs for a specific application
 async fn get_application_jobs(
+    State(provider): State<HistoryProvider>,
     Path(app_id): Path<String>,
 ) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
     info!("GET /api/v1/applications/{}/jobs", app_id);
-    // TODO: Implement job parsing from event logs
-    Ok(Json(vec![]))
+    provider
+        .get_application_jobs(&app_id)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            error!("Failed to get jobs for {}: {}", app_id, e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 /// Get executors for a specific application
@@ -193,13 +271,68 @@ async fn get_application_executors(
     }
 }
 
-/// Get stages for a specific application (placeholder)
+/// Get stages for a specific application
 async fn get_application_stages(
+    State(provider): State<HistoryProvider>,
     Path(app_id): Path<String>,
 ) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
     info!("GET /api/v1/applications/{}/stages", app_id);
-    // TODO: Implement stage parsing from event logs
-    Ok(Json(vec![]))
+    provider
+        .get_application_stages(&app_id)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            error!("Failed to get stages for {}: {}", app_id, e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Get raw OpenTelemetry spans for a specific application
+async fn get_application_otel_spans(
+    State(provider): State<HistoryProvider>,
+    Path(app_id): Path<String>,
+    Query(query): Query<OtelSpanQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+    provider
+        .get_otel_spans(&app_id, &query)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            error!("Failed to get OTel spans for {}: {}", app_id, e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Get raw OpenTelemetry metrics for a specific application
+async fn get_application_otel_metrics(
+    State(provider): State<HistoryProvider>,
+    Path(app_id): Path<String>,
+    Query(query): Query<OtelMetricQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+    provider
+        .get_otel_metrics(&app_id, &query)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            error!("Failed to get OTel metrics for {}: {}", app_id, e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Get raw OpenTelemetry logs for a specific application
+async fn get_application_otel_logs(
+    State(provider): State<HistoryProvider>,
+    Path(app_id): Path<String>,
+    Query(query): Query<OtelLogQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+    provider
+        .get_otel_logs(&app_id, &query)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            error!("Failed to get OTel logs for {}: {}", app_id, e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 /// Get storage info for a specific application (placeholder)
