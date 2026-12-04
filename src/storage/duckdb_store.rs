@@ -28,6 +28,11 @@ pub enum DbOperation {
         sql: String,
         response_tx: oneshot::Sender<Result<serde_json::Value>>,
     },
+    /// Read-only query returning every row as a JSON object keyed by column name
+    Select {
+        sql: String,
+        response_tx: oneshot::Sender<Result<Vec<Value>>>,
+    },
     Run {
         task: Box<dyn FnOnce(&Connection) + Send>,
     },
@@ -41,6 +46,7 @@ impl std::fmt::Debug for DbOperation {
                 .field("len", &events.len())
                 .finish(),
             Self::Query { sql, .. } => f.debug_struct("Query").field("sql", sql).finish(),
+            Self::Select { sql, .. } => f.debug_struct("Select").field("sql", sql).finish(),
             Self::Run { .. } => f.debug_struct("Run").finish(),
         }
     }
@@ -306,6 +312,9 @@ impl DuckDbStore {
                     let result = Self::worker_execute_query(&conn, &sql).await;
                     let _ = response_tx.send(result);
                 }
+                DbOperation::Select { sql, response_tx } => {
+                    let _ = response_tx.send(Self::worker_select(&conn, &sql));
+                }
                 DbOperation::Run { task } => {
                     task(&conn);
                 }
@@ -342,6 +351,49 @@ impl DuckDbStore {
             Ok(_) => Ok(serde_json::json!({"status": "success"})),
             Err(e) => Err(anyhow!("Query failed: {}", e)),
         }
+    }
+
+    /// Run a read-only query and convert every row into a JSON object
+    fn worker_select(conn: &Connection, sql: &str) -> Result<Vec<Value>> {
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| anyhow!("Failed to prepare query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let stmt = row.as_ref();
+                let mut obj = serde_json::Map::with_capacity(stmt.column_count());
+                for i in 0..stmt.column_count() {
+                    let name = stmt
+                        .column_name(i)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|_| format!("col{}", i));
+                    let value: duckdb::types::Value = row.get(i)?;
+                    obj.insert(name, duckdb_value_to_json(value));
+                }
+                Ok(Value::Object(obj))
+            })
+            .map_err(|e| anyhow!("Query failed: {}", e))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow!("Failed to read row: {}", e))
+    }
+
+    /// Execute a read-only SQL query on one of the workers, returning rows as JSON objects
+    pub async fn select_json(&self, sql: &str) -> Result<Vec<Value>> {
+        let worker_idx = self
+            .current_worker
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % self.workers.len();
+        let (response_tx, response_rx) = oneshot::channel();
+        self.workers[worker_idx]
+            .operation_tx
+            .send(DbOperation::Select {
+                sql: sql.to_string(),
+                response_tx,
+            })
+            .map_err(|e| anyhow!("Failed to send to worker: {}", e))?;
+        response_rx
+            .await
+            .map_err(|e| anyhow!("Worker response error: {}", e))?
     }
 
     /// Insert a batch of events using worker-based architecture
@@ -1790,10 +1842,8 @@ impl AnalyticalStorageBackend for DuckDbStore {
     }
 
     /// DuckDB-specific operations
-    async fn execute_custom_query(&self, _query: &str) -> Result<Vec<Value>> {
-        // Could implement custom SQL execution through workers
-        warn!("Custom query execution not implemented in worker architecture");
-        Ok(vec![])
+    async fn execute_custom_query(&self, query: &str) -> Result<Vec<Value>> {
+        self.select_json(query).await
     }
 
     async fn insert_otel_batch(&self, batch: OtelWriteBatch) -> Result<()> {
@@ -1818,6 +1868,42 @@ impl AnalyticalStorageBackend for DuckDbStore {
 
     async fn get_otel_logs(&self, app_id: &str, query: &OtelLogQuery) -> Result<Vec<Value>> {
         self.query_otel_logs(app_id, query).await
+    }
+}
+
+/// Convert a DuckDB value into the closest JSON representation
+fn duckdb_value_to_json(value: duckdb::types::Value) -> Value {
+    use duckdb::types::Value as D;
+    match value {
+        D::Null => Value::Null,
+        D::Boolean(b) => Value::Bool(b),
+        D::TinyInt(v) => Value::from(v),
+        D::SmallInt(v) => Value::from(v),
+        D::Int(v) => Value::from(v),
+        D::BigInt(v) => Value::from(v),
+        D::HugeInt(v) => Value::from(v as f64),
+        D::UTinyInt(v) => Value::from(v),
+        D::USmallInt(v) => Value::from(v),
+        D::UInt(v) => Value::from(v),
+        D::UBigInt(v) => Value::from(v),
+        D::Float(v) => serde_json::Number::from_f64(v as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        D::Double(v) => serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        D::Decimal(d) => d
+            .to_string()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        D::Text(s) | D::Enum(s) => Value::String(s),
+        D::List(items) | D::Array(items) => {
+            Value::Array(items.into_iter().map(duckdb_value_to_json).collect())
+        }
+        other => Value::String(format!("{:?}", other)),
     }
 }
 

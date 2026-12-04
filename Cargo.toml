@@ -52,7 +52,7 @@ toml = "0.8"
 async-trait = "0.1"
 
 # Analytical database
-duckdb = { version = "=1.20000.0", features = ["bundled"] }
+duckdb = { version = "=1.20000.0", features = ["bundled", "json"] }
 
 # Connection management for thread-local storage
 # (tokio already defined above with enhanced features)
