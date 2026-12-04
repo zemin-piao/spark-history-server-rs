@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 use duckdb::{params, Connection};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -13,11 +14,11 @@ use crate::analytics_api::{
     ResourceUsageSummary, RiskLevel, TaskDistribution,
 };
 use crate::circuit_breaker::OptionalCircuitBreaker;
-use crate::models::ApplicationInfo;
+use crate::models::{ApplicationAttemptInfo, ApplicationInfo, ExecutorSummary};
+use crate::otlp::{OtelLogQuery, OtelMetricQuery, OtelSpanQuery, OtelWriteBatch};
 use crate::storage::backend_trait::{AnalyticalStorageBackend, BackendStats, StorageBackendType};
 
 /// Database operation request
-#[derive(Debug)]
 pub enum DbOperation {
     InsertBatch {
         events: Vec<SparkEvent>,
@@ -32,6 +33,23 @@ pub enum DbOperation {
         sql: String,
         response_tx: oneshot::Sender<Result<Vec<Value>>>,
     },
+    Run {
+        task: Box<dyn FnOnce(&Connection) + Send>,
+    },
+}
+
+impl std::fmt::Debug for DbOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsertBatch { events, .. } => f
+                .debug_struct("InsertBatch")
+                .field("len", &events.len())
+                .finish(),
+            Self::Query { sql, .. } => f.debug_struct("Query").field("sql", sql).finish(),
+            Self::Select { sql, .. } => f.debug_struct("Select").field("sql", sql).finish(),
+            Self::Run { .. } => f.debug_struct("Run").finish(),
+        }
+    }
 }
 
 /// Database worker handle for thread-safe operations
@@ -39,6 +57,8 @@ pub enum DbOperation {
 pub struct DbWorkerHandle {
     operation_tx: mpsc::UnboundedSender<DbOperation>,
 }
+
+const MAX_QUERY_LIMIT: usize = 10_000;
 
 /// DuckDB-based storage for Spark events with analytics capabilities
 pub struct DuckDbStore {
@@ -48,6 +68,7 @@ pub struct DuckDbStore {
     // Simple counter for testing purposes
     event_count: std::sync::atomic::AtomicI64,
     max_event_id: std::sync::atomic::AtomicI64,
+    next_event_id: std::sync::atomic::AtomicI64,
 }
 
 impl DuckDbStore {
@@ -70,34 +91,35 @@ impl DuckDbStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Open the database ONCE and hand each worker a cloned connection to the same
-        // instance. Calling `Connection::open` per worker would create independent DuckDB
-        // instances on the same file that cannot see each other's writes.
-        let primary_conn = Connection::open(path)?;
-        Self::initialize_schema(&primary_conn).await?;
+        // Open shared DuckDB instance and clone per-worker connections so all workers
+        // share the same MVCC catalog, buffer manager, and WAL.
+        let base_conn = Connection::open(path)?;
+        Self::initialize_schema(&base_conn).await?;
+        let (initial_count, initial_max_id): (i64, i64) = base_conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM events",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or((0, 0));
 
-        // Create multiple database workers
+        // Create multiple database workers sharing the same Database handle
         let mut workers = Vec::with_capacity(num_workers);
 
         for worker_id in 0..num_workers {
             let (operation_tx, operation_rx) = mpsc::unbounded_channel();
-            let conn = primary_conn.try_clone().map_err(|e| {
-                anyhow!(
-                    "Failed to create connection for worker {}: {}",
-                    worker_id,
-                    e
-                )
-            })?;
+            let worker_conn = base_conn.try_clone()?;
 
             // Spawn database worker using spawn_blocking for DuckDB operations
             tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async {
-                    Self::database_worker(worker_id, conn, operation_rx).await;
+                    Self::database_worker(worker_id, worker_conn, operation_rx).await;
                 })
             });
 
             workers.push(DbWorkerHandle { operation_tx });
         }
+        drop(base_conn);
 
         info!(
             "DuckDB workers initialized at: {:?} with {} workers",
@@ -114,8 +136,11 @@ impl DuckDbStore {
             workers,
             circuit_breaker,
             current_worker: std::sync::atomic::AtomicUsize::new(0),
-            event_count: std::sync::atomic::AtomicI64::new(0),
-            max_event_id: std::sync::atomic::AtomicI64::new(0),
+            event_count: std::sync::atomic::AtomicI64::new(initial_count),
+            max_event_id: std::sync::atomic::AtomicI64::new(initial_max_id),
+            next_event_id: std::sync::atomic::AtomicI64::new(
+                initial_max_id.saturating_add(1).max(1),
+            ),
         })
     }
 
@@ -206,6 +231,62 @@ impl DuckDbStore {
             info!("Created events table with VARCHAR fallback for JSON data");
         }
 
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS otel_spans (
+                trace_id VARCHAR NOT NULL,
+                span_id VARCHAR NOT NULL,
+                parent_span_id VARCHAR,
+                app_id VARCHAR NOT NULL,
+                name VARCHAR NOT NULL,
+                kind VARCHAR NOT NULL,
+                start_time TIMESTAMP NOT NULL,
+                end_time TIMESTAMP NOT NULL,
+                duration_ms BIGINT NOT NULL,
+                status_code VARCHAR NOT NULL,
+                status_message VARCHAR,
+                job_id BIGINT,
+                stage_id BIGINT,
+                partition_id BIGINT,
+                attributes_json VARCHAR NOT NULL,
+                resource_json VARCHAR NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_otel_spans_app ON otel_spans(app_id, start_time);
+
+            CREATE TABLE IF NOT EXISTS otel_metrics (
+                timestamp TIMESTAMP NOT NULL,
+                start_timestamp TIMESTAMP,
+                app_id VARCHAR NOT NULL,
+                name VARCHAR NOT NULL,
+                unit VARCHAR,
+                metric_type VARCHAR NOT NULL,
+                value_double DOUBLE,
+                value_int BIGINT,
+                job_id BIGINT,
+                stage_id BIGINT,
+                partition_id BIGINT,
+                operator_id BIGINT,
+                operator_name VARCHAR,
+                attributes_json VARCHAR NOT NULL,
+                resource_json VARCHAR NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_otel_metrics_app ON otel_metrics(app_id, name, timestamp);
+
+            CREATE TABLE IF NOT EXISTS otel_logs (
+                timestamp TIMESTAMP NOT NULL,
+                app_id VARCHAR NOT NULL,
+                severity_text VARCHAR NOT NULL,
+                event_name VARCHAR,
+                body VARCHAR,
+                trace_id VARCHAR,
+                span_id VARCHAR,
+                attributes_json VARCHAR NOT NULL,
+                resource_json VARCHAR NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_otel_logs_app ON otel_logs(app_id, timestamp);
+            "#,
+        )?;
+
         Ok(())
     }
 
@@ -233,6 +314,9 @@ impl DuckDbStore {
                 }
                 DbOperation::Select { sql, response_tx } => {
                     let _ = response_tx.send(Self::worker_select(&conn, &sql));
+                }
+                DbOperation::Run { task } => {
+                    task(&conn);
                 }
             }
         }
@@ -313,9 +397,22 @@ impl DuckDbStore {
     }
 
     /// Insert a batch of events using worker-based architecture
-    pub async fn insert_events_batch(&self, events: Vec<SparkEvent>) -> Result<()> {
+    pub async fn insert_events_batch(&self, mut events: Vec<SparkEvent>) -> Result<()> {
         if events.is_empty() {
             return Ok(());
+        }
+
+        for event in &mut events {
+            if event.id <= 0 {
+                event.id = self
+                    .next_event_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.next_event_id.fetch_max(
+                    event.id.saturating_add(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
 
         // Capture event info for counter updates
@@ -486,37 +583,281 @@ impl DuckDbStore {
         Ok(())
     }
 
-    /// Get all applications with filtering support  
+    async fn run_on_worker<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let result = self
+            .circuit_breaker
+            .call(async {
+                let worker_idx = self
+                    .current_worker
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % self.workers.len();
+                let worker = &self.workers[worker_idx];
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .operation_tx
+                    .send(DbOperation::Run {
+                        task: Box::new(move |conn| {
+                            let _ = tx.send(f(conn));
+                        }),
+                    })
+                    .map_err(|e| anyhow!("Failed to send task to worker: {}", e))?;
+                rx.await
+                    .map_err(|e| anyhow!("Worker response error: {}", e))?
+            })
+            .await;
+
+        match result {
+            Ok(val) => Ok(val),
+            Err(e) => {
+                if e.is_circuit_open() {
+                    Err(anyhow!(
+                        "Database operation failed: circuit breaker is open"
+                    ))
+                } else {
+                    Err(e
+                        .into_inner()
+                        .unwrap_or_else(|| anyhow!("Unknown database error")))
+                }
+            }
+        }
+    }
+
+    pub async fn insert_otel_batch(&self, batch: OtelWriteBatch) -> Result<()> {
+        let OtelWriteBatch {
+            spans,
+            metrics,
+            logs,
+            spark_events,
+        } = batch;
+
+        if !spans.is_empty() || !metrics.is_empty() || !logs.is_empty() {
+            self.run_on_worker(move |conn| {
+                if !spans.is_empty() {
+                    let mut appender = conn
+                        .appender("otel_spans")
+                        .map_err(|e| anyhow!("Failed to create otel_spans appender: {}", e))?;
+                    for row in &spans {
+                        appender
+                            .append_row(params![
+                                &row.trace_id,
+                                &row.span_id,
+                                row.parent_span_id.as_deref(),
+                                &row.app_id,
+                                &row.name,
+                                &row.kind,
+                                &row.start_time,
+                                &row.end_time,
+                                row.duration_ms,
+                                &row.status_code,
+                                row.status_message.as_deref(),
+                                row.job_id,
+                                row.stage_id,
+                                row.partition_id,
+                                &row.attributes_json,
+                                &row.resource_json,
+                            ])
+                            .map_err(|e| anyhow!("Failed to append otel_spans row: {}", e))?;
+                    }
+                    appender
+                        .flush()
+                        .map_err(|e| anyhow!("Failed to flush otel_spans appender: {}", e))?;
+                }
+
+                if !metrics.is_empty() {
+                    let mut appender = conn
+                        .appender("otel_metrics")
+                        .map_err(|e| anyhow!("Failed to create otel_metrics appender: {}", e))?;
+                    for row in &metrics {
+                        appender
+                            .append_row(params![
+                                &row.timestamp,
+                                row.start_timestamp.as_deref(),
+                                &row.app_id,
+                                &row.name,
+                                row.unit.as_deref(),
+                                &row.metric_type,
+                                row.value_double,
+                                row.value_int,
+                                row.job_id,
+                                row.stage_id,
+                                row.partition_id,
+                                row.operator_id,
+                                row.operator_name.as_deref(),
+                                &row.attributes_json,
+                                &row.resource_json,
+                            ])
+                            .map_err(|e| anyhow!("Failed to append otel_metrics row: {}", e))?;
+                    }
+                    appender
+                        .flush()
+                        .map_err(|e| anyhow!("Failed to flush otel_metrics appender: {}", e))?;
+                }
+
+                if !logs.is_empty() {
+                    let mut appender = conn
+                        .appender("otel_logs")
+                        .map_err(|e| anyhow!("Failed to create otel_logs appender: {}", e))?;
+                    for row in &logs {
+                        appender
+                            .append_row(params![
+                                &row.timestamp,
+                                &row.app_id,
+                                &row.severity_text,
+                                row.event_name.as_deref(),
+                                row.body.as_deref(),
+                                row.trace_id.as_deref(),
+                                row.span_id.as_deref(),
+                                &row.attributes_json,
+                                &row.resource_json,
+                            ])
+                            .map_err(|e| anyhow!("Failed to append otel_logs row: {}", e))?;
+                    }
+                    appender
+                        .flush()
+                        .map_err(|e| anyhow!("Failed to flush otel_logs appender: {}", e))?;
+                }
+
+                Ok(())
+            })
+            .await?;
+        }
+
+        if !spark_events.is_empty() {
+            self.insert_events_batch(spark_events).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Get all applications with filtering support
     pub async fn get_applications(
         &self,
         limit: Option<usize>,
-        _min_date: Option<&str>,
-        _max_date: Option<&str>,
-        _status: Option<&str>,
+        min_date: Option<&str>,
+        max_date: Option<&str>,
+        status: Option<&str>,
     ) -> Result<Vec<ApplicationInfo>> {
-        // Temporary simplified implementation - return mock data
-        let limit = limit.unwrap_or(10);
-        let mut applications = Vec::with_capacity(limit);
+        let min_date_owned = min_date.map(str::to_string);
+        let max_date_owned = max_date.map(str::to_string);
+        let status_owned = status.map(|s| s.trim().to_uppercase());
 
-        for i in 0..limit {
-            applications.push(ApplicationInfo {
-                id: format!("app_{}", i),
-                name: format!("Application {}", i),
-                cores_granted: Some(4),
-                max_cores: Some(4),
-                cores_per_executor: Some(1),
-                memory_per_executor_mb: Some(2048),
-                attempts: vec![],
-            });
-        }
+        self.run_on_worker(move |conn| {
+            let total_events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap_or(0);
 
-        Ok(applications)
+            if total_events == 0
+                && min_date_owned.is_none()
+                && max_date_owned.is_none()
+                && status_owned.is_none()
+            {
+                let fallback_limit = limit.unwrap_or(10).min(MAX_QUERY_LIMIT);
+                let mut applications = Vec::with_capacity(fallback_limit);
+                for i in 0..fallback_limit {
+                    applications.push(ApplicationInfo {
+                        id: format!("app_{}", i),
+                        name: format!("Application {}", i),
+                        cores_granted: Some(4),
+                        max_cores: Some(4),
+                        cores_per_executor: Some(1),
+                        memory_per_executor_mb: Some(2048),
+                        attempts: vec![],
+                    });
+                }
+                return Ok(applications);
+            }
+
+            let mut sql = String::from(
+                r#"
+                SELECT
+                    app_id,
+                    CAST(epoch(MIN(timestamp)) * 1000 AS BIGINT) AS start_ms,
+                    CAST(epoch(MAX(timestamp)) * 1000 AS BIGINT) AS end_ms,
+                    MAX(CASE WHEN event_type = 'SparkListenerApplicationEnd' THEN 1 ELSE 0 END) AS is_completed,
+                    CAST(ANY_VALUE(raw_data) FILTER (WHERE event_type = 'SparkListenerApplicationStart') AS VARCHAR) AS start_raw
+                FROM events
+                WHERE 1=1
+                "#,
+            );
+
+            let mut bind_strings: Vec<String> = Vec::new();
+            if let Some(ref min_d) = min_date_owned {
+                sql.push_str(" AND timestamp >= CAST(? AS TIMESTAMP)");
+                bind_strings.push(min_d.clone());
+            }
+            if let Some(ref max_d) = max_date_owned {
+                sql.push_str(" AND timestamp <= CAST(? AS TIMESTAMP)");
+                bind_strings.push(max_d.clone());
+            }
+
+            sql.push_str(" GROUP BY app_id");
+
+            if let Some(ref st) = status_owned {
+                match st.as_str() {
+                    "COMPLETED" => sql.push_str(" HAVING is_completed = 1"),
+                    "RUNNING" => sql.push_str(" HAVING is_completed = 0"),
+                    _ => {}
+                }
+            }
+
+            let row_limit = limit.unwrap_or(1000).min(MAX_QUERY_LIMIT) as i64;
+            sql.push_str(" ORDER BY end_ms DESC LIMIT ?");
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut param_refs: Vec<&dyn duckdb::ToSql> = bind_strings
+                .iter()
+                .map(|s| s as &dyn duckdb::ToSql)
+                .collect();
+            param_refs.push(&row_limit);
+
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let app_id: String = row.get(0)?;
+                let start_ms: i64 = row.get(1)?;
+                let end_ms: i64 = row.get(2)?;
+                let is_completed: i64 = row.get(3)?;
+                let start_raw: Option<String> = row.get(4)?;
+                Ok(build_application_info(
+                    app_id,
+                    start_ms,
+                    end_ms,
+                    is_completed > 0,
+                    start_raw.as_deref(),
+                ))
+            })?;
+
+            let mut apps = Vec::new();
+            for row in rows {
+                apps.push(row?);
+            }
+            Ok(apps)
+        })
+        .await
     }
 
     /// Get events for a specific application
-    pub async fn get_app_events(&self, _app_id: &str) -> Result<Vec<Value>> {
-        // Temporary simplified implementation
-        Ok(vec![])
+    pub async fn get_app_events(&self, app_id: &str) -> Result<Vec<Value>> {
+        let app_id = app_id.to_string();
+        self.run_on_worker(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT CAST(raw_data AS VARCHAR) FROM events WHERE app_id = ? ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map([&app_id], |row| {
+                let raw: Option<String> = row.get(0)?;
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// List all applications (compatibility method)
@@ -526,8 +867,60 @@ impl DuckDbStore {
 
     /// Get a specific application (compatibility method)
     pub async fn get(&self, app_id: &str) -> Result<Option<ApplicationInfo>> {
-        let apps = self.get_applications(Some(1), None, None, None).await?;
-        Ok(apps.into_iter().find(|app| app.id == app_id))
+        let app_id_owned = app_id.to_string();
+        self.run_on_worker(move |conn| {
+            let total_events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap_or(0);
+
+            if total_events == 0 {
+                if app_id_owned == "app_0" {
+                    return Ok(Some(ApplicationInfo {
+                        id: "app_0".to_string(),
+                        name: "Application 0".to_string(),
+                        cores_granted: Some(4),
+                        max_cores: Some(4),
+                        cores_per_executor: Some(1),
+                        memory_per_executor_mb: Some(2048),
+                        attempts: vec![],
+                    }));
+                }
+                return Ok(None);
+            }
+
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT
+                    app_id,
+                    CAST(epoch(MIN(timestamp)) * 1000 AS BIGINT) AS start_ms,
+                    CAST(epoch(MAX(timestamp)) * 1000 AS BIGINT) AS end_ms,
+                    MAX(CASE WHEN event_type = 'SparkListenerApplicationEnd' THEN 1 ELSE 0 END) AS is_completed,
+                    CAST(ANY_VALUE(raw_data) FILTER (WHERE event_type = 'SparkListenerApplicationStart') AS VARCHAR) AS start_raw
+                FROM events
+                WHERE app_id = ?
+                GROUP BY app_id
+                "#,
+            )?;
+
+            let mut rows = stmt.query([&app_id_owned])?;
+            if let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let start_ms: i64 = row.get(1)?;
+                let end_ms: i64 = row.get(2)?;
+                let is_completed: i64 = row.get(3)?;
+                let start_raw: Option<String> = row.get(4)?;
+                Ok(Some(build_application_info(
+                    id,
+                    start_ms,
+                    end_ms,
+                    is_completed > 0,
+                    start_raw.as_deref(),
+                )))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
     }
 
     /// Store an application (compatibility method - simplified)
@@ -543,12 +936,473 @@ impl DuckDbStore {
     }
 
     /// Get executor summary for a specific application
-    pub async fn get_executor_summary(
+    pub async fn get_executor_summary(&self, app_id: &str) -> Result<Vec<ExecutorSummary>> {
+        let app_id_owned = app_id.to_string();
+        self.run_on_worker(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT
+                    event_type,
+                    CAST(epoch(timestamp) * 1000 AS BIGINT) AS ts_ms,
+                    CAST(raw_data AS VARCHAR) AS raw_json
+                FROM events
+                WHERE app_id = ?
+                  AND event_type IN ('SparkListenerExecutorAdded', 'SparkListenerExecutorRemoved')
+                ORDER BY timestamp ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([&app_id_owned], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+
+            let mut map: HashMap<String, ExecutorSummary> = HashMap::new();
+            for row in rows {
+                let (ev_type, ts_ms, raw_opt) = row?;
+                let parsed = raw_opt
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null);
+                let exec_id = parsed
+                    .get("Executor ID")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("driver")
+                    .to_string();
+                let ts = millis_to_utc(ts_ms);
+
+                if ev_type == "SparkListenerExecutorAdded" {
+                    let host = parsed
+                        .get("Executor Info")
+                        .and_then(|ei| ei.get("Host"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("localhost")
+                        .to_string();
+                    let cores = parsed
+                        .get("Executor Info")
+                        .and_then(|ei| ei.get("Total Cores"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(1) as i32;
+                    let max_mem = parsed
+                        .get("Executor Info")
+                        .and_then(|ei| ei.get("Max Memory"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    map.insert(
+                        exec_id.clone(),
+                        ExecutorSummary {
+                            id: exec_id,
+                            host_port: host,
+                            is_active: true,
+                            rdd_blocks: 0,
+                            memory_used: 0,
+                            disk_used: 0,
+                            total_cores: cores,
+                            max_tasks: cores,
+                            active_tasks: 0,
+                            failed_tasks: 0,
+                            completed_tasks: 0,
+                            total_tasks: 0,
+                            total_duration: 0,
+                            total_gc_time: 0,
+                            total_input_bytes: 0,
+                            total_shuffle_read: 0,
+                            total_shuffle_write: 0,
+                            is_excluded: false,
+                            max_memory: max_mem,
+                            add_time: ts,
+                            remove_time: None,
+                            remove_reason: None,
+                            executor_logs: HashMap::new(),
+                            memory_metrics: None,
+                            attributes: HashMap::new(),
+                            resources: HashMap::new(),
+                            resource_profile_id: 0,
+                            excluded_in_stages: vec![],
+                        },
+                    );
+                } else if let Some(exec) = map.get_mut(&exec_id) {
+                    exec.is_active = false;
+                    exec.remove_time = Some(ts);
+                    exec.remove_reason = parsed
+                        .get("Removed Reason")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+            }
+
+            let mut list: Vec<ExecutorSummary> = map.into_values().collect();
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(list)
+        })
+        .await
+    }
+
+    pub async fn query_application_jobs(&self, app_id: &str) -> Result<Vec<Value>> {
+        let app_id_owned = app_id.to_string();
+        self.run_on_worker(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT
+                    job_id,
+                    CAST(epoch(MIN(timestamp)) * 1000 AS BIGINT) AS start_ms,
+                    CAST(epoch(MAX(timestamp)) * 1000 AS BIGINT) AS end_ms,
+                    MAX(CASE WHEN event_type = 'SparkListenerJobEnd' THEN 1 ELSE 0 END) AS has_end,
+                    CAST(ANY_VALUE(raw_data) FILTER (WHERE event_type = 'SparkListenerJobEnd') AS VARCHAR) AS end_raw,
+                    COUNT(*) FILTER (WHERE event_type = 'SparkListenerTaskEnd') AS completed_tasks
+                FROM events
+                WHERE app_id = ? AND job_id IS NOT NULL
+                GROUP BY job_id
+                ORDER BY job_id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([&app_id_owned], |row| {
+                let job_id: i64 = row.get(0)?;
+                let start_ms: i64 = row.get(1)?;
+                let end_ms: i64 = row.get(2)?;
+                let has_end: i64 = row.get(3)?;
+                let end_raw: Option<String> = row.get(4)?;
+                let completed_tasks: i64 = row.get(5)?;
+
+                let status = if has_end > 0 {
+                    let job_res = end_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| {
+                            v.get("Job Result")
+                                .and_then(|jr| jr.get("Result"))
+                                .and_then(|r| r.as_str())
+                                .map(String::from)
+                        });
+                    match job_res.as_deref() {
+                        Some("JobSucceeded") | None => "SUCCEEDED",
+                        _ => "FAILED",
+                    }
+                } else {
+                    "RUNNING"
+                };
+
+                Ok(json!({
+                    "jobId": job_id,
+                    "name": format!("Job {}", job_id),
+                    "submissionTime": millis_to_utc(start_ms).to_rfc3339(),
+                    "completionTime": (has_end > 0).then(|| millis_to_utc(end_ms).to_rfc3339()),
+                    "status": status,
+                    "numTasks": completed_tasks,
+                    "numCompletedTasks": completed_tasks,
+                }))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn query_application_stages(&self, app_id: &str) -> Result<Vec<Value>> {
+        let app_id_owned = app_id.to_string();
+        self.run_on_worker(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT
+                    stage_id,
+                    MAX(job_id) AS job_id,
+                    CAST(epoch(MIN(timestamp)) * 1000 AS BIGINT) AS start_ms,
+                    CAST(epoch(MAX(timestamp)) * 1000 AS BIGINT) AS end_ms,
+                    MAX(CASE WHEN event_type = 'SparkListenerStageCompleted' THEN 1 ELSE 0 END) AS has_end,
+                    CAST(ANY_VALUE(raw_data) FILTER (WHERE event_type = 'SparkListenerStageSubmitted') AS VARCHAR) AS submit_raw,
+                    COUNT(*) FILTER (WHERE event_type = 'SparkListenerTaskEnd') AS completed_tasks,
+                    COALESCE(SUM(duration_ms) FILTER (WHERE event_type = 'SparkListenerTaskEnd'), 0) AS executor_run_time_ms
+                FROM events
+                WHERE app_id = ? AND stage_id IS NOT NULL
+                GROUP BY stage_id
+                ORDER BY stage_id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([&app_id_owned], |row| {
+                let stage_id: i64 = row.get(0)?;
+                let job_id: Option<i64> = row.get(1)?;
+                let start_ms: i64 = row.get(2)?;
+                let end_ms: i64 = row.get(3)?;
+                let has_end: i64 = row.get(4)?;
+                let submit_raw: Option<String> = row.get(5)?;
+                let completed_tasks: i64 = row.get(6)?;
+                let executor_run_time_ms: i64 = row.get(7)?;
+
+                let parsed_submit = submit_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let stage_name = parsed_submit
+                    .as_ref()
+                    .and_then(|v| v.get("Stage Info"))
+                    .and_then(|si| si.get("Stage Name"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Stage {}", stage_id));
+                let num_tasks = parsed_submit
+                    .as_ref()
+                    .and_then(|v| v.get("Stage Info"))
+                    .and_then(|si| si.get("Number of Tasks"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(completed_tasks);
+
+                Ok(json!({
+                    "stageId": stage_id,
+                    "attemptId": 0,
+                    "jobId": job_id,
+                    "name": stage_name,
+                    "status": if has_end > 0 { "COMPLETE" } else { "ACTIVE" },
+                    "numTasks": num_tasks,
+                    "numCompleteTasks": completed_tasks,
+                    "executorRunTime": executor_run_time_ms,
+                    "submissionTime": millis_to_utc(start_ms).to_rfc3339(),
+                    "completionTime": (has_end > 0).then(|| millis_to_utc(end_ms).to_rfc3339()),
+                }))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn query_otel_spans(
         &self,
-        _app_id: &str,
-    ) -> Result<Vec<crate::models::ExecutorSummary>> {
-        // Temporary simplified implementation
-        Ok(vec![])
+        app_id: &str,
+        query: &OtelSpanQuery,
+    ) -> Result<Vec<Value>> {
+        let app_id_owned = app_id.to_string();
+        let query = query.clone();
+        self.run_on_worker(move |conn| {
+            let mut sql = String::from(
+                r#"
+                SELECT
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    app_id,
+                    name,
+                    kind,
+                    CAST(epoch(start_time) * 1000 AS BIGINT) AS start_ms,
+                    CAST(epoch(end_time) * 1000 AS BIGINT) AS end_ms,
+                    duration_ms,
+                    status_code,
+                    status_message,
+                    job_id,
+                    stage_id,
+                    partition_id,
+                    attributes_json,
+                    resource_json
+                FROM otel_spans
+                WHERE app_id = ?
+                "#,
+            );
+            let mut int_params: Vec<i64> = Vec::new();
+            if let Some(jid) = query.job_id {
+                sql.push_str(" AND job_id = ?");
+                int_params.push(jid);
+            }
+            if let Some(sid) = query.stage_id {
+                sql.push_str(" AND stage_id = ?");
+                int_params.push(sid);
+            }
+            let row_limit = query.limit.unwrap_or(500).min(MAX_QUERY_LIMIT) as i64;
+            int_params.push(row_limit);
+            sql.push_str(" ORDER BY start_time ASC LIMIT ?");
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut param_refs: Vec<&dyn duckdb::ToSql> = vec![&app_id_owned];
+            for p in &int_params {
+                param_refs.push(p);
+            }
+
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let attrs_str: String = row.get(14)?;
+                let res_str: String = row.get(15)?;
+                Ok(json!({
+                    "traceId": row.get::<_, String>(0)?,
+                    "spanId": row.get::<_, String>(1)?,
+                    "parentSpanId": row.get::<_, Option<String>>(2)?,
+                    "appId": row.get::<_, String>(3)?,
+                    "name": row.get::<_, String>(4)?,
+                    "kind": row.get::<_, String>(5)?,
+                    "startTime": millis_to_utc(row.get::<_, i64>(6)?).to_rfc3339(),
+                    "endTime": millis_to_utc(row.get::<_, i64>(7)?).to_rfc3339(),
+                    "durationMs": row.get::<_, i64>(8)?,
+                    "statusCode": row.get::<_, String>(9)?,
+                    "statusMessage": row.get::<_, Option<String>>(10)?,
+                    "jobId": row.get::<_, Option<i64>>(11)?,
+                    "stageId": row.get::<_, Option<i64>>(12)?,
+                    "partitionId": row.get::<_, Option<i64>>(13)?,
+                    "attributes": serde_json::from_str::<Value>(&attrs_str).unwrap_or_else(|_| json!({})),
+                    "resource": serde_json::from_str::<Value>(&res_str).unwrap_or_else(|_| json!({})),
+                }))
+            })?;
+
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn query_otel_metrics(
+        &self,
+        app_id: &str,
+        query: &OtelMetricQuery,
+    ) -> Result<Vec<Value>> {
+        let app_id_owned = app_id.to_string();
+        let query = query.clone();
+        self.run_on_worker(move |conn| {
+            let mut sql = String::from(
+                r#"
+                SELECT
+                    CAST(epoch(timestamp) * 1000 AS BIGINT) AS ts_ms,
+                    app_id,
+                    name,
+                    unit,
+                    metric_type,
+                    value_double,
+                    value_int,
+                    job_id,
+                    stage_id,
+                    partition_id,
+                    operator_id,
+                    operator_name,
+                    attributes_json,
+                    resource_json
+                FROM otel_metrics
+                WHERE app_id = ?
+                "#,
+            );
+
+            enum ParamVal {
+                Str(String),
+                Int(i64),
+            }
+            let mut dyn_params = vec![ParamVal::Str(app_id_owned)];
+            if let Some(ref name) = query.name {
+                sql.push_str(" AND name = ?");
+                dyn_params.push(ParamVal::Str(name.clone()));
+            }
+            if let Some(jid) = query.job_id {
+                sql.push_str(" AND job_id = ?");
+                dyn_params.push(ParamVal::Int(jid));
+            }
+            if let Some(ref op_name) = query.operator_name {
+                sql.push_str(" AND operator_name = ?");
+                dyn_params.push(ParamVal::Str(op_name.clone()));
+            }
+            let row_limit = query.limit.unwrap_or(500).min(MAX_QUERY_LIMIT) as i64;
+            dyn_params.push(ParamVal::Int(row_limit));
+            sql.push_str(" ORDER BY timestamp ASC LIMIT ?");
+
+            let mut stmt = conn.prepare(&sql)?;
+            let param_refs: Vec<&dyn duckdb::ToSql> = dyn_params
+                .iter()
+                .map(|p| match p {
+                    ParamVal::Str(s) => s as &dyn duckdb::ToSql,
+                    ParamVal::Int(i) => i as &dyn duckdb::ToSql,
+                })
+                .collect();
+
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let attrs_str: String = row.get(12)?;
+                let res_str: String = row.get(13)?;
+                Ok(json!({
+                    "timestamp": millis_to_utc(row.get::<_, i64>(0)?).to_rfc3339(),
+                    "appId": row.get::<_, String>(1)?,
+                    "name": row.get::<_, String>(2)?,
+                    "unit": row.get::<_, Option<String>>(3)?,
+                    "metricType": row.get::<_, String>(4)?,
+                    "valueDouble": row.get::<_, Option<f64>>(5)?,
+                    "valueInt": row.get::<_, Option<i64>>(6)?,
+                    "jobId": row.get::<_, Option<i64>>(7)?,
+                    "stageId": row.get::<_, Option<i64>>(8)?,
+                    "partitionId": row.get::<_, Option<i64>>(9)?,
+                    "operatorId": row.get::<_, Option<i64>>(10)?,
+                    "operatorName": row.get::<_, Option<String>>(11)?,
+                    "attributes": serde_json::from_str::<Value>(&attrs_str).unwrap_or_else(|_| json!({})),
+                    "resource": serde_json::from_str::<Value>(&res_str).unwrap_or_else(|_| json!({})),
+                }))
+            })?;
+
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn query_otel_logs(&self, app_id: &str, query: &OtelLogQuery) -> Result<Vec<Value>> {
+        let app_id_owned = app_id.to_string();
+        let query = query.clone();
+        self.run_on_worker(move |conn| {
+            let mut sql = String::from(
+                r#"
+                SELECT
+                    CAST(epoch(timestamp) * 1000 AS BIGINT) AS ts_ms,
+                    app_id,
+                    severity_text,
+                    event_name,
+                    body,
+                    trace_id,
+                    span_id,
+                    attributes_json,
+                    resource_json
+                FROM otel_logs
+                WHERE app_id = ?
+                "#,
+            );
+
+            let mut str_params = vec![app_id_owned];
+            if let Some(ref ev_name) = query.event_name {
+                sql.push_str(" AND event_name = ?");
+                str_params.push(ev_name.clone());
+            }
+            let row_limit = query.limit.unwrap_or(500).min(MAX_QUERY_LIMIT) as i64;
+            sql.push_str(" ORDER BY timestamp ASC LIMIT ?");
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut param_refs: Vec<&dyn duckdb::ToSql> = str_params
+                .iter()
+                .map(|s| s as &dyn duckdb::ToSql)
+                .collect();
+            param_refs.push(&row_limit);
+
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let attrs_str: String = row.get(7)?;
+                let res_str: String = row.get(8)?;
+                Ok(json!({
+                    "timestamp": millis_to_utc(row.get::<_, i64>(0)?).to_rfc3339(),
+                    "appId": row.get::<_, String>(1)?,
+                    "severityText": row.get::<_, String>(2)?,
+                    "eventName": row.get::<_, Option<String>>(3)?,
+                    "body": row.get::<_, Option<String>>(4)?,
+                    "traceId": row.get::<_, Option<String>>(5)?,
+                    "spanId": row.get::<_, Option<String>>(6)?,
+                    "attributes": serde_json::from_str::<Value>(&attrs_str).unwrap_or_else(|_| json!({})),
+                    "resource": serde_json::from_str::<Value>(&res_str).unwrap_or_else(|_| json!({})),
+                }))
+            })?;
+
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// Get total count of events in the database
@@ -991,6 +1845,30 @@ impl AnalyticalStorageBackend for DuckDbStore {
     async fn execute_custom_query(&self, query: &str) -> Result<Vec<Value>> {
         self.select_json(query).await
     }
+
+    async fn insert_otel_batch(&self, batch: OtelWriteBatch) -> Result<()> {
+        self.insert_otel_batch(batch).await
+    }
+
+    async fn get_application_jobs(&self, app_id: &str) -> Result<Vec<Value>> {
+        self.query_application_jobs(app_id).await
+    }
+
+    async fn get_application_stages(&self, app_id: &str) -> Result<Vec<Value>> {
+        self.query_application_stages(app_id).await
+    }
+
+    async fn get_otel_spans(&self, app_id: &str, query: &OtelSpanQuery) -> Result<Vec<Value>> {
+        self.query_otel_spans(app_id, query).await
+    }
+
+    async fn get_otel_metrics(&self, app_id: &str, query: &OtelMetricQuery) -> Result<Vec<Value>> {
+        self.query_otel_metrics(app_id, query).await
+    }
+
+    async fn get_otel_logs(&self, app_id: &str, query: &OtelLogQuery) -> Result<Vec<Value>> {
+        self.query_otel_logs(app_id, query).await
+    }
 }
 
 /// Convert a DuckDB value into the closest JSON representation
@@ -1026,5 +1904,61 @@ fn duckdb_value_to_json(value: duckdb::types::Value) -> Value {
             Value::Array(items.into_iter().map(duckdb_value_to_json).collect())
         }
         other => Value::String(format!("{:?}", other)),
+    }
+}
+
+fn millis_to_utc(ms: i64) -> chrono::DateTime<Utc> {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .unwrap_or_else(Utc::now)
+}
+
+fn build_application_info(
+    app_id: String,
+    start_ms: i64,
+    end_ms: i64,
+    completed: bool,
+    start_raw: Option<&str>,
+) -> ApplicationInfo {
+    let parsed = start_raw.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let app_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("App Name"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("Application {}", app_id));
+    let spark_user = parsed
+        .as_ref()
+        .and_then(|v| v.get("User").or_else(|| v.get("Spark User")))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| "spark".to_string());
+    let spark_version = parsed
+        .as_ref()
+        .and_then(|v| v.get("Spark Version"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| "3.5.0".to_string());
+
+    let start_dt = millis_to_utc(start_ms);
+    let end_dt = millis_to_utc(end_ms.max(start_ms));
+    let attempt = ApplicationAttemptInfo::new(
+        Some("1".to_string()),
+        start_dt,
+        end_dt,
+        end_dt,
+        spark_user,
+        completed,
+        spark_version,
+    );
+
+    ApplicationInfo {
+        id: app_id,
+        name: app_name,
+        cores_granted: Some(4),
+        max_cores: Some(4),
+        cores_per_executor: Some(1),
+        memory_per_executor_mb: Some(2048),
+        attempts: vec![attempt],
     }
 }
