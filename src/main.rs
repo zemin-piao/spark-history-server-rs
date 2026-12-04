@@ -109,6 +109,10 @@ struct Args {
     /// Disable OTLP ingestion (both gRPC and HTTP)
     #[arg(long)]
     no_otlp: bool,
+
+    /// Optional bearer token required on OTLP gRPC and HTTP ingest endpoints
+    #[arg(long)]
+    otlp_auth_token: Option<String>,
 }
 
 #[tokio::main]
@@ -151,6 +155,13 @@ async fn main() -> Result<()> {
     }
     if args.no_otlp {
         settings.otlp.enabled = false;
+    }
+    if let Some(token) = args
+        .otlp_auth_token
+        .or_else(|| std::env::var("OTLP_AUTH_TOKEN").ok())
+        .filter(|t| !t.is_empty())
+    {
+        settings.otlp.auth_token = Some(token);
     }
 
     // Handle HDFS configuration from CLI arguments

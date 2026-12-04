@@ -52,6 +52,8 @@ pub struct DbWorkerHandle {
     operation_tx: mpsc::UnboundedSender<DbOperation>,
 }
 
+const MAX_QUERY_LIMIT: usize = 10_000;
+
 /// DuckDB-based storage for Spark events with analytics capabilities
 pub struct DuckDbStore {
     workers: Vec<DbWorkerHandle>,
@@ -60,6 +62,7 @@ pub struct DuckDbStore {
     // Simple counter for testing purposes
     event_count: std::sync::atomic::AtomicI64,
     max_event_id: std::sync::atomic::AtomicI64,
+    next_event_id: std::sync::atomic::AtomicI64,
 }
 
 impl DuckDbStore {
@@ -129,6 +132,9 @@ impl DuckDbStore {
             current_worker: std::sync::atomic::AtomicUsize::new(0),
             event_count: std::sync::atomic::AtomicI64::new(initial_count),
             max_event_id: std::sync::atomic::AtomicI64::new(initial_max_id),
+            next_event_id: std::sync::atomic::AtomicI64::new(
+                initial_max_id.saturating_add(1).max(1),
+            ),
         })
     }
 
@@ -339,9 +345,22 @@ impl DuckDbStore {
     }
 
     /// Insert a batch of events using worker-based architecture
-    pub async fn insert_events_batch(&self, events: Vec<SparkEvent>) -> Result<()> {
+    pub async fn insert_events_batch(&self, mut events: Vec<SparkEvent>) -> Result<()> {
         if events.is_empty() {
             return Ok(());
+        }
+
+        for event in &mut events {
+            if event.id <= 0 {
+                event.id = self
+                    .next_event_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.next_event_id.fetch_max(
+                    event.id.saturating_add(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
 
         // Capture event info for counter updates
@@ -684,7 +703,7 @@ impl DuckDbStore {
                 && max_date_owned.is_none()
                 && status_owned.is_none()
             {
-                let fallback_limit = limit.unwrap_or(10);
+                let fallback_limit = limit.unwrap_or(10).min(MAX_QUERY_LIMIT);
                 let mut applications = Vec::with_capacity(fallback_limit);
                 for i in 0..fallback_limit {
                     applications.push(ApplicationInfo {
@@ -733,14 +752,15 @@ impl DuckDbStore {
                 }
             }
 
-            let row_limit = limit.unwrap_or(1000);
-            sql.push_str(&format!(" ORDER BY end_ms DESC LIMIT {}", row_limit));
+            let row_limit = limit.unwrap_or(1000).min(MAX_QUERY_LIMIT) as i64;
+            sql.push_str(" ORDER BY end_ms DESC LIMIT ?");
 
             let mut stmt = conn.prepare(&sql)?;
-            let param_refs: Vec<&dyn duckdb::ToSql> = bind_strings
+            let mut param_refs: Vec<&dyn duckdb::ToSql> = bind_strings
                 .iter()
                 .map(|s| s as &dyn duckdb::ToSql)
                 .collect();
+            param_refs.push(&row_limit);
 
             let rows = stmt.query_map(param_refs.as_slice(), |row| {
                 let app_id: String = row.get(0)?;
@@ -1140,8 +1160,9 @@ impl DuckDbStore {
                 sql.push_str(" AND stage_id = ?");
                 int_params.push(sid);
             }
-            let row_limit = query.limit.unwrap_or(500);
-            sql.push_str(&format!(" ORDER BY start_time ASC LIMIT {}", row_limit));
+            let row_limit = query.limit.unwrap_or(500).min(MAX_QUERY_LIMIT) as i64;
+            int_params.push(row_limit);
+            sql.push_str(" ORDER BY start_time ASC LIMIT ?");
 
             let mut stmt = conn.prepare(&sql)?;
             let mut param_refs: Vec<&dyn duckdb::ToSql> = vec![&app_id_owned];
@@ -1228,8 +1249,9 @@ impl DuckDbStore {
                 sql.push_str(" AND operator_name = ?");
                 dyn_params.push(ParamVal::Str(op_name.clone()));
             }
-            let row_limit = query.limit.unwrap_or(500);
-            sql.push_str(&format!(" ORDER BY timestamp ASC LIMIT {}", row_limit));
+            let row_limit = query.limit.unwrap_or(500).min(MAX_QUERY_LIMIT) as i64;
+            dyn_params.push(ParamVal::Int(row_limit));
+            sql.push_str(" ORDER BY timestamp ASC LIMIT ?");
 
             let mut stmt = conn.prepare(&sql)?;
             let param_refs: Vec<&dyn duckdb::ToSql> = dyn_params
@@ -1296,14 +1318,15 @@ impl DuckDbStore {
                 sql.push_str(" AND event_name = ?");
                 str_params.push(ev_name.clone());
             }
-            let row_limit = query.limit.unwrap_or(500);
-            sql.push_str(&format!(" ORDER BY timestamp ASC LIMIT {}", row_limit));
+            let row_limit = query.limit.unwrap_or(500).min(MAX_QUERY_LIMIT) as i64;
+            sql.push_str(" ORDER BY timestamp ASC LIMIT ?");
 
             let mut stmt = conn.prepare(&sql)?;
-            let param_refs: Vec<&dyn duckdb::ToSql> = str_params
+            let mut param_refs: Vec<&dyn duckdb::ToSql> = str_params
                 .iter()
                 .map(|s| s as &dyn duckdb::ToSql)
                 .collect();
+            param_refs.push(&row_limit);
 
             let rows = stmt.query_map(param_refs.as_slice(), |row| {
                 let attrs_str: String = row.get(7)?;

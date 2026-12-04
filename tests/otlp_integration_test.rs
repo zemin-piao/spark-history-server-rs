@@ -605,6 +605,7 @@ async fn test_otlp_backpressure_returns_429_and_resource_exhausted() -> Result<(
         max_queue_batches: 1,
         batch_size: 1,
         flush_interval_ms: 60_000,
+        auth_token: None,
     };
 
     let harness = TestHarness::start_with_provider(TempDir::new()?, provider, config).await?;
@@ -651,5 +652,174 @@ async fn test_otlp_backpressure_returns_429_and_resource_exhausted() -> Result<(
 
     let _ = release_tx.send(true);
     harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_otlp_bearer_auth_and_restart_id_continuity_and_redaction() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir
+        .path()
+        .join("restart_events.db")
+        .to_string_lossy()
+        .to_string();
+
+    // --- Run #1 with bearer auth enabled ---
+    let auth_cfg = OtlpConfig {
+        auth_token: Some("super-secret-ingest-token".to_string()),
+        ..OtlpConfig::default()
+    };
+    assert!(
+        !format!("{:?}", auth_cfg).contains("super-secret-ingest-token"),
+        "Debug impl of OtlpConfig must redact auth_token"
+    );
+
+    let provider1 = StorageBackendFactory::create_backend(StorageConfig::DuckDB {
+        database_path: db_path.clone(),
+        num_workers: 2,
+        batch_size: 100,
+    })
+    .await?;
+
+    let handle1 = start_otlp_processor(provider1.clone(), &auth_cfg);
+    let ingestor1 = handle1.ingestor();
+    let (grpc_addr1, grpc_shutdown1, _) =
+        spawn_otlp_grpc_server("127.0.0.1:0".parse()?, ingestor1.clone()).await?;
+    let app1 = create_app_with_otlp(provider1.clone(), Some(ingestor1)).await?;
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let http_url1 = format!("http://{}", listener1.local_addr()?);
+    let http_task1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, app1).await;
+    });
+
+    let http = reqwest::Client::new();
+    let mut grpc_trace = TraceServiceClient::connect(format!("http://{}", grpc_addr1)).await?;
+
+    let span_req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![0x01; 16],
+                    span_id: vec![0x02; 8],
+                    name: "ScanExec".to_string(),
+                    start_time_unix_nano: 1_764_765_000_000_000_000,
+                    end_time_unix_nano: 1_764_765_000_050_000_000,
+                    attributes: vec![
+                        kv_str("session.id", "run-1"),
+                        kv_int("execution.job.id", 1),
+                        kv_int("execution.partition", 0),
+                        kv_str("s3.secret_access_key", "DO_NOT_LEAK_ME"),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+
+    // Unauthenticated gRPC must be rejected with UNAUTHENTICATED
+    let unauth_grpc = grpc_trace.export(span_req.clone()).await.unwrap_err();
+    assert_eq!(unauth_grpc.code(), tonic::Code::Unauthenticated);
+
+    // Unauthenticated HTTP must be rejected with 401
+    let unauth_http = http
+        .post(format!("{}/v1/traces", http_url1))
+        .header("Content-Type", "application/x-protobuf")
+        .body(span_req.encode_to_vec())
+        .send()
+        .await?;
+    assert_eq!(unauth_http.status(), 401);
+
+    // Authenticated gRPC succeeds
+    let mut authed_req = tonic::Request::new(span_req.clone());
+    authed_req.metadata_mut().insert(
+        "authorization",
+        "Bearer super-secret-ingest-token".parse().unwrap(),
+    );
+    grpc_trace.export(authed_req).await?;
+    handle1.ingestor().flush().await?;
+
+    // Verify redaction via API and limit clamping
+    let spans: Vec<Value> = http
+        .get(format!(
+            "{}/api/v1/applications/sail-run-1/otel/spans?limit=999999999",
+            http_url1
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0]["attributes"]["s3.secret_access_key"], "[REDACTED]");
+
+    http_task1.abort();
+    let _ = grpc_shutdown1.send(());
+    handle1.shutdown().await;
+    drop(provider1);
+
+    // --- Run #2 reopening the SAME DuckDB file (verifies no PRIMARY KEY collision!) ---
+    let provider2 = StorageBackendFactory::create_backend(StorageConfig::DuckDB {
+        database_path: db_path,
+        num_workers: 2,
+        batch_size: 100,
+    })
+    .await?;
+    let handle2 = start_otlp_processor(provider2.clone(), &OtlpConfig::default());
+    let ingestor2 = handle2.ingestor();
+    let app2 = create_app_with_otlp(provider2.clone(), Some(ingestor2.clone())).await?;
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let http_url2 = format!("http://{}", listener2.local_addr()?);
+    let http_task2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+
+    let span_req2 = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![0x03; 16],
+                    span_id: vec![0x04; 8],
+                    name: "FilterExec".to_string(),
+                    start_time_unix_nano: 1_764_765_010_000_000_000,
+                    end_time_unix_nano: 1_764_765_010_080_000_000,
+                    attributes: vec![
+                        kv_str("session.id", "run-2"),
+                        kv_int("execution.job.id", 1),
+                        kv_int("execution.partition", 0),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+
+    let resp2 = http
+        .post(format!("{}/v1/traces", http_url2))
+        .header("Content-Type", "application/x-protobuf")
+        .body(span_req2.encode_to_vec())
+        .send()
+        .await?;
+    assert_eq!(resp2.status(), 200);
+    ingestor2.flush().await?;
+
+    let apps: Vec<ApplicationInfo> = http
+        .get(format!("{}/api/v1/applications", http_url2))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        apps.len(),
+        2,
+        "Both run-1 and run-2 must exist without PK collision"
+    );
+
+    http_task2.abort();
+    handle2.shutdown().await;
     Ok(())
 }

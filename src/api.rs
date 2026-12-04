@@ -173,9 +173,8 @@ async fn list_applications(
                         }
                         true
                     });
-                    if let Some(limit) = params.limit {
-                        apps.truncate(limit);
-                    }
+                    let max_limit = params.limit.unwrap_or(1000).min(10_000);
+                    apps.truncate(max_limit);
                     info!("Returning {} applications", apps.len());
                     Ok(Json(apps))
                 }

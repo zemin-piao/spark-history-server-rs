@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -48,8 +48,12 @@ use crate::config::OtlpConfig;
 use crate::storage::{HistoryProvider, SparkEvent};
 
 const SAIL_SYSTEM_EVENT_NAME: &str = "sail.system";
+const MAX_COMPRESSED_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DECOMPRESSED_BODY_BYTES: u64 = 64 * 1024 * 1024;
-const OTLP_EVENT_ID_BASE: i64 = 1_000_000_000_000;
+const MAX_TRACKED_SESSIONS: usize = 10_000;
+const MAX_TRACKED_JOBS: usize = 50_000;
+const MAX_INFLIGHT_TASKS: usize = 50_000;
+const REDACTED: &str = "[REDACTED]";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OtelSpanRow {
@@ -176,9 +180,27 @@ enum ProcessorCommand {
 #[derive(Clone)]
 pub struct OtlpIngestor {
     tx: mpsc::Sender<ProcessorCommand>,
+    auth_token: Option<Arc<str>>,
 }
 
 impl OtlpIngestor {
+    pub fn check_bearer_auth(&self, auth_header: Option<&str>) -> bool {
+        let Some(ref expected) = self.auth_token else {
+            return true;
+        };
+        let Some(raw) = auth_header else {
+            return false;
+        };
+        let provided = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+            .map(str::trim);
+        match provided {
+            Some(tok) => constant_time_eq(tok.as_bytes(), expected.as_bytes()),
+            None => false,
+        }
+    }
+
     pub fn ingest_traces(&self, request: ExportTraceServiceRequest) -> Result<(), OtlpIngestError> {
         self.enqueue(ProcessorCommand::Traces(request))
     }
@@ -243,11 +265,16 @@ pub fn start_otlp_processor(provider: HistoryProvider, config: &OtlpConfig) -> O
     let batch_size = config.batch_size.max(1);
     let flush_interval = Duration::from_millis(config.flush_interval_ms.max(10));
     let (tx, rx) = mpsc::channel(capacity);
+    let auth_token = config
+        .auth_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(Arc::<str>::from);
 
     let join_handle = tokio::spawn(run_processor_loop(provider, rx, batch_size, flush_interval));
 
     OtlpProcessorHandle {
-        ingestor: OtlpIngestor { tx },
+        ingestor: OtlpIngestor { tx, auth_token },
         join_handle,
     }
 }
@@ -430,11 +457,44 @@ enum SailSystemEvent {
     },
 }
 
+struct BoundedSet<T> {
+    set: HashSet<T>,
+    order: VecDeque<T>,
+    capacity: usize,
+}
+
+impl<T: Eq + Hash + Clone> BoundedSet<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn contains(&self, item: &T) -> bool {
+        self.set.contains(item)
+    }
+
+    fn insert(&mut self, item: T) -> bool {
+        if self.set.contains(&item) {
+            return false;
+        }
+        if self.set.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.order.push_back(item.clone());
+        self.set.insert(item)
+    }
+}
+
 pub struct SailProjector {
-    next_event_id: AtomicI64,
-    seen_app_starts: HashSet<String>,
-    system_task_jobs: HashSet<(String, Option<i64>)>,
+    seen_app_starts: BoundedSet<String>,
+    system_task_jobs: BoundedSet<(String, Option<i64>)>,
     task_start_times: BTreeMap<(String, u64, u64, u64, u64), DateTime<Utc>>,
+    max_inflight_tasks: usize,
 }
 
 impl Default for SailProjector {
@@ -445,16 +505,20 @@ impl Default for SailProjector {
 
 impl SailProjector {
     pub fn new() -> Self {
-        Self {
-            next_event_id: AtomicI64::new(OTLP_EVENT_ID_BASE),
-            seen_app_starts: HashSet::new(),
-            system_task_jobs: HashSet::new(),
-            task_start_times: BTreeMap::new(),
-        }
+        Self::with_capacities(MAX_TRACKED_SESSIONS, MAX_TRACKED_JOBS, MAX_INFLIGHT_TASKS)
     }
 
-    fn alloc_event_id(&self) -> i64 {
-        self.next_event_id.fetch_add(1, Ordering::Relaxed)
+    pub fn with_capacities(
+        max_sessions: usize,
+        max_jobs: usize,
+        max_inflight_tasks: usize,
+    ) -> Self {
+        Self {
+            seen_app_starts: BoundedSet::new(max_sessions),
+            system_task_jobs: BoundedSet::new(max_jobs),
+            task_start_times: BTreeMap::new(),
+            max_inflight_tasks: max_inflight_tasks.max(1),
+        }
     }
 
     pub fn process_logs(&mut self, req: &ExportLogsServiceRequest) -> OtelWriteBatch {
@@ -470,12 +534,12 @@ impl SailProjector {
                     let attr_map = kv_slice_to_map(&record.attributes);
                     let attributes_json =
                         serde_json::to_string(&attr_map).unwrap_or_else(|_| "{}".into());
-                    let body_str = record.body.as_ref().and_then(any_value_to_string);
+                    let raw_body_str = record.body.as_ref().and_then(any_value_to_raw_string);
                     let event_name = non_empty(&record.event_name);
 
                     let parsed_system_event =
                         if event_name.as_deref() == Some(SAIL_SYSTEM_EVENT_NAME) {
-                            match body_str.as_deref() {
+                            match raw_body_str.as_deref() {
                                 Some(raw_body) => {
                                     match serde_json::from_str::<SailSystemEvent>(raw_body) {
                                         Ok(ev) => Some(ev),
@@ -490,6 +554,8 @@ impl SailProjector {
                         } else {
                             None
                         };
+
+                    let sanitized_body = raw_body_str.as_deref().map(sanitize_log_body);
 
                     let app_id = parsed_system_event
                         .as_ref()
@@ -513,7 +579,7 @@ impl SailProjector {
                             record.severity_text.clone()
                         },
                         event_name,
-                        body: body_str,
+                        body: sanitized_body,
                         trace_id: non_empty_hex(&record.trace_id),
                         span_id: non_empty_hex(&record.span_id),
                         attributes_json,
@@ -628,7 +694,7 @@ impl SailProjector {
                             "Sail Operator": span.name,
                         });
                         batch.spark_events.push(SparkEvent {
-                            id: self.alloc_event_id(),
+                            id: 0,
                             app_id: app_id.clone(),
                             event_type: "SparkListenerTaskEnd".to_string(),
                             timestamp: end_dt.to_rfc3339(),
@@ -845,7 +911,7 @@ impl SailProjector {
             "Spark Version": extract_str_attr(resource_map, "service.version").unwrap_or_else(|| "sail".to_string()),
         });
         SparkEvent {
-            id: self.alloc_event_id(),
+            id: 0,
             app_id: app_id.to_string(),
             event_type: "SparkListenerApplicationStart".to_string(),
             timestamp: ts.to_rfc3339(),
@@ -893,7 +959,7 @@ impl SailProjector {
                     "Spark Version": "sail",
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerApplicationStart".to_string(),
                     timestamp: created_at.to_rfc3339(),
@@ -907,6 +973,8 @@ impl SailProjector {
             SailSystemEvent::SessionUpdated {
                 status, updated_at, ..
             } if status == "DELETED" => {
+                self.task_start_times
+                    .retain(|(tracked_app, _, _, _, _), _| tracked_app != app_id);
                 let raw_data = json!({
                     "Event": "SparkListenerApplicationEnd",
                     "Engine": "sail",
@@ -914,7 +982,7 @@ impl SailProjector {
                     "Timestamp": updated_at.timestamp_millis(),
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerApplicationEnd".to_string(),
                     timestamp: updated_at.to_rfc3339(),
@@ -942,7 +1010,7 @@ impl SailProjector {
                     "Status": status,
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerJobStart".to_string(),
                     timestamp: created_at.to_rfc3339(),
@@ -975,7 +1043,7 @@ impl SailProjector {
                     "Job Result": { "Result": job_result },
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerJobEnd".to_string(),
                     timestamp: updated_at.to_rfc3339(),
@@ -1013,7 +1081,7 @@ impl SailProjector {
                     }
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerStageSubmitted".to_string(),
                     timestamp: created_at.to_rfc3339(),
@@ -1047,7 +1115,7 @@ impl SailProjector {
                     }
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerStageCompleted".to_string(),
                     timestamp: updated_at.to_rfc3339(),
@@ -1072,6 +1140,9 @@ impl SailProjector {
                 let tid = synthesize_task_id(stage, partition, attempt);
                 self.system_task_jobs
                     .insert((app_id.to_string(), Some(jid)));
+                if self.task_start_times.len() >= self.max_inflight_tasks {
+                    self.task_start_times.pop_first();
+                }
                 self.task_start_times.insert(
                     (app_id.to_string(), job_id, stage, partition, attempt),
                     created_at,
@@ -1094,7 +1165,7 @@ impl SailProjector {
                     }
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerTaskStart".to_string(),
                     timestamp: created_at.to_rfc3339(),
@@ -1149,7 +1220,7 @@ impl SailProjector {
                     }
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerTaskEnd".to_string(),
                     timestamp: updated_at.to_rfc3339(),
@@ -1185,7 +1256,7 @@ impl SailProjector {
                     }
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerExecutorAdded".to_string(),
                     timestamp: created_at.to_rfc3339(),
@@ -1210,7 +1281,7 @@ impl SailProjector {
                     "Removed Reason": status,
                 });
                 Some(SparkEvent {
-                    id: self.alloc_event_id(),
+                    id: 0,
                     app_id: app_id.to_string(),
                     event_type: "SparkListenerExecutorRemoved".to_string(),
                     timestamp: updated_at.to_rfc3339(),
@@ -1297,7 +1368,10 @@ fn extract_resource_map(resource: Option<&Resource>) -> BTreeMap<String, Value> 
 fn kv_slice_to_map(kvs: &[KeyValue]) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
     for kv in kvs {
-        if let Some(val) = kv.value.as_ref().and_then(any_value_to_json) {
+        if is_sensitive_key(&kv.key) {
+            map.insert(kv.key.clone(), Value::String(REDACTED.to_string()));
+        } else if let Some(mut val) = kv.value.as_ref().and_then(any_value_to_json) {
+            redact_json_value(&mut val);
             map.insert(kv.key.clone(), val);
         }
     }
@@ -1323,10 +1397,14 @@ fn any_value_to_json(av: &AnyValue) -> Option<Value> {
                 .values
                 .iter()
                 .filter_map(|kv| {
-                    kv.value
-                        .as_ref()
-                        .and_then(any_value_to_json)
-                        .map(|v| (kv.key.clone(), v))
+                    if is_sensitive_key(&kv.key) {
+                        Some((kv.key.clone(), Value::String(REDACTED.to_string())))
+                    } else {
+                        kv.value
+                            .as_ref()
+                            .and_then(any_value_to_json)
+                            .map(|v| (kv.key.clone(), v))
+                    }
                 })
                 .collect();
             Some(Value::Object(obj))
@@ -1336,7 +1414,7 @@ fn any_value_to_json(av: &AnyValue) -> Option<Value> {
     }
 }
 
-fn any_value_to_string(av: &AnyValue) -> Option<String> {
+fn any_value_to_raw_string(av: &AnyValue) -> Option<String> {
     match av.value.as_ref()? {
         any_value::Value::StringValue(s) => Some(s.clone()),
         other => any_value_to_json(&AnyValue {
@@ -1344,6 +1422,196 @@ fn any_value_to_string(av: &AnyValue) -> Option<String> {
         })
         .map(|v| v.to_string()),
     }
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "authorization",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "keytab",
+        "sas_key",
+        "account_key",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn redact_json_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            let option_key_sensitive = matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("option_created" | "option_updated")
+            ) && map
+                .get("key")
+                .and_then(Value::as_str)
+                .is_some_and(is_sensitive_key);
+
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_key(k) || (option_key_sensitive && k == "value") {
+                    *v = Value::String(REDACTED.to_string());
+                } else {
+                    redact_json_value(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_json_value(item);
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(mut nested) = serde_json::from_str::<Value>(trimmed) {
+                    redact_json_value(&mut nested);
+                    if let Ok(reencoded) = serde_json::to_string(&nested) {
+                        *s = reencoded;
+                        return;
+                    }
+                }
+            }
+            *s = scrub_sensitive_text(s);
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_log_body(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
+            redact_json_value(&mut parsed);
+            if let Ok(out) = serde_json::to_string(&parsed) {
+                return out;
+            }
+        }
+    }
+    scrub_sensitive_text(raw)
+}
+
+fn scrub_sensitive_text(input: &str) -> String {
+    let mut out = scrub_url_userinfo(input);
+    for prefix in [
+        ";token=",
+        "?token=",
+        "&token=",
+        "token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "access_key=",
+        "secret_access_key=",
+        "api_key=",
+    ] {
+        out = scrub_kv_param(&out, prefix);
+    }
+    out = scrub_bearer_scheme(&out);
+    out
+}
+
+fn scrub_url_userinfo(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme_idx = scheme_pos + 3;
+        result.push_str(&rest[..after_scheme_idx]);
+        rest = &rest[after_scheme_idx..];
+
+        let authority_end = rest
+            .find(['/', '?', '#', ' ', '"', '\''])
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                result.push_str(&userinfo[..=colon_pos]);
+                result.push_str(REDACTED);
+                result.push_str(&authority[at_pos..]);
+            } else {
+                result.push_str(authority);
+            }
+        } else {
+            result.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    result.push_str(rest);
+    result
+}
+
+fn scrub_kv_param(input: &str, prefix: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let Some(_) = lower.find(&prefix_lower) else {
+        return input.to_string();
+    };
+
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel_idx) = lower[cursor..].find(&prefix_lower) {
+        let abs_idx = cursor + rel_idx;
+        if prefix_lower == "token=" && abs_idx > 0 {
+            let prev = input.as_bytes()[abs_idx - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                result.push_str(&input[cursor..abs_idx + prefix.len()]);
+                cursor = abs_idx + prefix.len();
+                continue;
+            }
+        }
+        let val_start = abs_idx + prefix.len();
+        result.push_str(&input[cursor..val_start]);
+        let val_len = input[val_start..]
+            .find([';', '&', ' ', '"', '\'', '\n', '\r', ','])
+            .unwrap_or(input.len() - val_start);
+        result.push_str(REDACTED);
+        cursor = val_start + val_len;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn scrub_bearer_scheme(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "bearer ";
+    if !lower.contains(needle) {
+        return input.to_string();
+    }
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel_idx) = lower[cursor..].find(needle) {
+        let abs_idx = cursor + rel_idx;
+        let tok_start = abs_idx + needle.len();
+        result.push_str(&input[cursor..tok_start]);
+        let tok_len = input[tok_start..]
+            .find([' ', '"', '\'', ';', ',', '\n', '\r'])
+            .unwrap_or(input.len() - tok_start);
+        if tok_len > 0 {
+            result.push_str(REDACTED);
+        }
+        cursor = tok_start + tok_len;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn extract_str_attr(map: &BTreeMap<String, Value>, key: &str) -> Option<String> {
@@ -1401,6 +1669,7 @@ pub fn otlp_http_router(ingestor: OtlpIngestor) -> Router {
         .route("/v1/traces", post(http_export_traces))
         .route("/v1/metrics", post(http_export_metrics))
         .route("/v1/logs", post(http_export_logs))
+        .layer(DefaultBodyLimit::max(MAX_COMPRESSED_BODY_BYTES))
         .with_state(ingestor)
 }
 
@@ -1502,11 +1771,23 @@ fn normalize_otlp_metrics_json(val: &mut Value) {
     }
 }
 
+fn verify_http_auth(ingestor: &OtlpIngestor, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if ingestor.check_bearer_auth(auth_header) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
 async fn http_export_traces(
     State(ingestor): State<OtlpIngestor>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
+    verify_http_auth(&ingestor, &headers)?;
     let encoding = detect_encoding(&headers)?;
     let raw = decode_body_bytes(&headers, body)?;
     let req = match encoding {
@@ -1530,6 +1811,7 @@ async fn http_export_metrics(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
+    verify_http_auth(&ingestor, &headers)?;
     let encoding = detect_encoding(&headers)?;
     let raw = decode_body_bytes(&headers, body)?;
     let req = match encoding {
@@ -1558,6 +1840,7 @@ async fn http_export_logs(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
+    verify_http_auth(&ingestor, &headers)?;
     let encoding = detect_encoding(&headers)?;
     let raw = decode_body_bytes(&headers, body)?;
     let req = match encoding {
@@ -1594,12 +1877,27 @@ fn map_ingest_err_grpc(err: OtlpIngestError) -> tonic::Status {
     }
 }
 
+fn verify_grpc_auth(
+    ingestor: &OtlpIngestor,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), tonic::Status> {
+    let auth_header = metadata.get("authorization").and_then(|v| v.to_str().ok());
+    if ingestor.check_bearer_auth(auth_header) {
+        Ok(())
+    } else {
+        Err(tonic::Status::unauthenticated(
+            "Missing or invalid bearer token",
+        ))
+    }
+}
+
 #[tonic::async_trait]
 impl TraceService for OtlpGrpcService {
     async fn export(
         &self,
         request: tonic::Request<ExportTraceServiceRequest>,
     ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+        verify_grpc_auth(&self.ingestor, request.metadata())?;
         self.ingestor
             .ingest_traces(request.into_inner())
             .map_err(map_ingest_err_grpc)?;
@@ -1615,6 +1913,7 @@ impl MetricsService for OtlpGrpcService {
         &self,
         request: tonic::Request<ExportMetricsServiceRequest>,
     ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+        verify_grpc_auth(&self.ingestor, request.metadata())?;
         self.ingestor
             .ingest_metrics(request.into_inner())
             .map_err(map_ingest_err_grpc)?;
@@ -1630,6 +1929,7 @@ impl LogsService for OtlpGrpcService {
         &self,
         request: tonic::Request<ExportLogsServiceRequest>,
     ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+        verify_grpc_auth(&self.ingestor, request.metadata())?;
         self.ingestor
             .ingest_logs(request.into_inner())
             .map_err(map_ingest_err_grpc)?;
@@ -1652,13 +1952,17 @@ pub async fn spawn_otlp_grpc_server(
     let incoming = tokio_stream_from_listener(listener);
     let svc = Arc::new(OtlpGrpcService { ingestor });
 
+    let max_msg_bytes = MAX_DECOMPRESSED_BODY_BYTES as usize;
     let trace_svc = TraceServiceServer::new((*svc).clone())
+        .max_decoding_message_size(max_msg_bytes)
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
     let metrics_svc = MetricsServiceServer::new((*svc).clone())
+        .max_decoding_message_size(max_msg_bytes)
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
     let logs_svc = LogsServiceServer::new((*svc).clone())
+        .max_decoding_message_size(max_msg_bytes)
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
 
@@ -1956,5 +2260,146 @@ mod tests {
         assert_eq!(batch.logs[0].app_id, "sail-pod-xyz");
         assert_eq!(batch.logs[0].body.as_deref(), Some("{not-valid-json"));
         assert!(batch.spark_events.is_empty());
+    }
+
+    #[test]
+    fn test_secret_redaction_in_attributes_options_and_urls() {
+        let mut projector = SailProjector::new();
+        let log_req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![
+                        kv_str("service.name", "sail.driver"),
+                        kv_str("aws_secret_access_key", "AKIA-SUPER-SECRET"),
+                    ],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![
+                        LogRecord {
+                            time_unix_nano: 1_700_000_000_000_000_000,
+                            event_name: SAIL_SYSTEM_EVENT_NAME.to_string(),
+                            body: Some(AnyValue {
+                                value: Some(any_value::Value::StringValue(
+                                    r#"{"type":"option_created","key":"s3.secret_access_key","value":"top-secret-s3"}"#.into(),
+                                )),
+                            }),
+                            ..Default::default()
+                        },
+                        LogRecord {
+                            time_unix_nano: 1_700_000_001_000_000_000,
+                            body: Some(AnyValue {
+                                value: Some(any_value::Value::StringValue(
+                                    "Connected to sc://cluster.local:15002;token=my-jwt-tok and postgres://admin:hunter2@db.internal:5432/prod".into(),
+                                )),
+                            }),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let log_batch = projector.process_logs(&log_req);
+        assert!(!log_batch.logs[0]
+            .resource_json
+            .contains("AKIA-SUPER-SECRET"));
+        assert!(log_batch.logs[0].resource_json.contains(REDACTED));
+        let opt_body = log_batch.logs[0].body.as_deref().unwrap();
+        assert!(!opt_body.contains("top-secret-s3"));
+        assert!(opt_body.contains(REDACTED));
+
+        let conn_body = log_batch.logs[1].body.as_deref().unwrap();
+        assert!(!conn_body.contains("my-jwt-tok"));
+        assert!(!conn_body.contains("hunter2"));
+        assert!(conn_body.contains(";token=[REDACTED]"));
+        assert!(conn_body.contains("postgres://admin:[REDACTED]@db.internal:5432/prod"));
+
+        // Embedded JSON inside object_store.options span attribute is also redacted
+        let trace_req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: vec![1; 16],
+                        span_id: vec![2; 8],
+                        name: "ObjectStoreRead".to_string(),
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        end_time_unix_nano: 1_700_000_000_010_000_000,
+                        attributes: vec![
+                            kv_str("session.id", "sec-1"),
+                            kv_str(
+                                "object_store.options",
+                                r#"{"endpoint":"https://s3.local","secret_access_key":"raw-key-999"}"#,
+                            ),
+                            kv_str("partition_key", "2026-12-03"),
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let trace_batch = projector.process_traces(&trace_req);
+        let attrs = &trace_batch.spans[0].attributes_json;
+        assert!(!attrs.contains("raw-key-999"));
+        assert!(
+            attrs.contains("2026-12-03"),
+            "non-secret partition_key must be preserved"
+        );
+    }
+
+    #[test]
+    fn test_bounded_projector_state_eviction_and_session_cleanup() {
+        let mut projector = SailProjector::with_capacities(2, 2, 2);
+
+        for i in 0..5u64 {
+            let req = ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: vec![LogRecord {
+                            time_unix_nano: 1_700_000_000_000_000_000 + i,
+                            event_name: SAIL_SYSTEM_EVENT_NAME.to_string(),
+                            body: Some(AnyValue {
+                                value: Some(any_value::Value::StringValue(format!(
+                                    r#"{{"type":"task_created","session_id":"s-{i}","job_id":{i},"stage":0,"partition":0,"attempt":0,"status":"RUNNING","created_at":"2026-12-03T10:00:00Z"}}"#
+                                ))),
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            };
+            let _ = projector.process_logs(&req);
+        }
+
+        assert!(projector.task_start_times.len() <= 2);
+        assert!(projector.system_task_jobs.set.len() <= 2);
+
+        // Deleting session s-4 removes its in-flight task entry immediately
+        let del_req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        time_unix_nano: 1_700_000_010_000_000_000,
+                        event_name: SAIL_SYSTEM_EVENT_NAME.to_string(),
+                        body: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(
+                                r#"{"type":"session_updated","session_id":"s-4","status":"DELETED","updated_at":"2026-12-03T10:00:10Z"}"#.into(),
+                            )),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let _ = projector.process_logs(&del_req);
+        assert_eq!(projector.task_start_times.len(), 1);
     }
 }

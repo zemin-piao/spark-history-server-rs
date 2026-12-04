@@ -10,7 +10,7 @@ pub struct Settings {
     pub otlp: OtlpConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OtlpConfig {
     pub enabled: bool,
@@ -19,6 +19,25 @@ pub struct OtlpConfig {
     pub max_queue_batches: usize,
     pub batch_size: usize,
     pub flush_interval_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for OtlpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtlpConfig")
+            .field("enabled", &self.enabled)
+            .field("grpc_port", &self.grpc_port)
+            .field("http_enabled", &self.http_enabled)
+            .field("max_queue_batches", &self.max_queue_batches)
+            .field("batch_size", &self.batch_size)
+            .field("flush_interval_ms", &self.flush_interval_ms)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for OtlpConfig {
@@ -30,6 +49,7 @@ impl Default for OtlpConfig {
             max_queue_batches: 1024,
             batch_size: 2000,
             flush_interval_ms: 1000,
+            auth_token: None,
         }
     }
 }
@@ -162,7 +182,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             server: ServerConfig {
-                host: "0.0.0.0".to_string(),
+                host: "127.0.0.1".to_string(),
                 port: 18080,
                 max_applications: 1000,
             },
