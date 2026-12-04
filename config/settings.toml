@@ -18,3 +18,12 @@ failure_threshold = 10          # Number of failures before opening circuit
 success_threshold = 5           # Number of successes needed to close circuit from half-open
 timeout_duration_secs = 15      # Time to wait before trying half-open (in seconds)
 window_duration_secs = 60       # Time window for counting failures (in seconds)
+
+[otlp]
+enabled = true
+grpc_port = 4317
+http_enabled = true
+max_queue_batches = 1024
+batch_size = 2000
+flush_interval_ms = 1000
+

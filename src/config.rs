@@ -6,6 +6,32 @@ use std::fs;
 pub struct Settings {
     pub server: ServerConfig,
     pub history: HistoryConfig,
+    #[serde(default)]
+    pub otlp: OtlpConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OtlpConfig {
+    pub enabled: bool,
+    pub grpc_port: Option<u16>,
+    pub http_enabled: bool,
+    pub max_queue_batches: usize,
+    pub batch_size: usize,
+    pub flush_interval_ms: u64,
+}
+
+impl Default for OtlpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            grpc_port: Some(4317),
+            http_enabled: true,
+            max_queue_batches: 1024,
+            batch_size: 2000,
+            flush_interval_ms: 1000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +177,7 @@ impl Default for Settings {
                 s3: None,
                 circuit_breaker: Some(CircuitBreakerConfig::default()),
             },
+            otlp: OtlpConfig::default(),
         }
     }
 }

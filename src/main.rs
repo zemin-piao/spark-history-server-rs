@@ -5,17 +5,10 @@ use std::net::SocketAddr;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
-mod analytics_api;
-mod api;
-mod circuit_breaker;
-mod config;
-mod dashboard;
-mod models;
-mod s3_reader;
-mod storage;
-
-use crate::api::create_app;
-use crate::config::{HdfsConfig, KerberosConfig, S3Config, Settings};
+use spark_history_server::api::create_app_with_otlp;
+use spark_history_server::config::{HdfsConfig, KerberosConfig, S3Config, Settings};
+use spark_history_server::otlp::{spawn_otlp_grpc_server, start_otlp_processor};
+use spark_history_server::storage;
 
 #[derive(Parser, Debug)]
 #[command(name = "spark-history-server")]
@@ -108,6 +101,14 @@ struct Args {
     /// S3 read timeout in milliseconds
     #[arg(long, default_value = "60000")]
     s3_read_timeout: u64,
+
+    /// Port for the OTLP/gRPC listener (overrides config)
+    #[arg(long)]
+    otlp_grpc_port: Option<u16>,
+
+    /// Disable OTLP ingestion (both gRPC and HTTP)
+    #[arg(long)]
+    no_otlp: bool,
 }
 
 #[tokio::main]
@@ -144,6 +145,12 @@ async fn main() -> Result<()> {
     }
     if let Some(log_directory) = args.log_directory {
         settings.history.log_directory = log_directory;
+    }
+    if let Some(otlp_grpc_port) = args.otlp_grpc_port {
+        settings.otlp.grpc_port = Some(otlp_grpc_port);
+    }
+    if args.no_otlp {
+        settings.otlp.enabled = false;
     }
 
     // Handle HDFS configuration from CLI arguments
@@ -233,7 +240,7 @@ async fn main() -> Result<()> {
     }
 
     // Initialize history provider using the factory
-    use crate::storage::{StorageBackendFactory, StorageConfig};
+    use storage::{StorageBackendFactory, StorageConfig};
     let storage_config = StorageConfig::DuckDB {
         database_path: settings
             .history
@@ -255,8 +262,29 @@ async fn main() -> Result<()> {
         event_processing_task(processing_provider, log_directory, update_interval).await;
     });
 
+    // Optionally start OTLP processor and gRPC server
+    let mut otlp_handle = None;
+    let mut grpc_shutdown = None;
+    let mut http_otlp_ingestor = None;
+
+    if settings.otlp.enabled {
+        let handle = start_otlp_processor(history_provider.clone(), &settings.otlp);
+        let ingestor = handle.ingestor();
+        if settings.otlp.http_enabled {
+            http_otlp_ingestor = Some(ingestor.clone());
+        }
+        if let Some(grpc_port) = settings.otlp.grpc_port {
+            let grpc_addr: SocketAddr = format!("{}:{}", settings.server.host, grpc_port)
+                .parse()
+                .expect("Invalid OTLP gRPC address");
+            let (_, shutdown_tx, grpc_join) = spawn_otlp_grpc_server(grpc_addr, ingestor).await?;
+            grpc_shutdown = Some((shutdown_tx, grpc_join));
+        }
+        otlp_handle = Some(handle);
+    }
+
     // Create the web application
-    let app = create_app(history_provider).await?;
+    let app = create_app_with_otlp(history_provider, http_otlp_ingestor).await?;
 
     // Start the server
     let addr: SocketAddr = format!("{}:{}", settings.server.host, settings.server.port)
@@ -266,7 +294,20 @@ async fn main() -> Result<()> {
     info!("Server listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Shutdown signal received, draining telemetry buffers...");
+        })
+        .await?;
+
+    if let Some((shutdown_tx, grpc_join)) = grpc_shutdown {
+        let _ = shutdown_tx.send(());
+        let _ = grpc_join.await;
+    }
+    if let Some(handle) = otlp_handle {
+        handle.shutdown().await;
+    }
 
     Ok(())
 }
@@ -383,10 +424,10 @@ async fn process_event_file(
     provider: &storage::HistoryProvider,
     event_id_counter: &mut i64,
 ) -> Result<usize> {
-    use crate::storage::SparkEvent;
     use serde_json::Value;
     use std::fs::File;
     use std::io::{BufRead, BufReader};
+    use storage::SparkEvent;
 
     let file = File::open(file_path)?;
     let reader = BufReader::new(file);
