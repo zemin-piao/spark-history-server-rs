@@ -1,14 +1,15 @@
 use askama::Template;
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    response::Html,
+    response::{Html, IntoResponse, Json, Response},
     routing::get,
     Router,
 };
 use serde::Deserialize;
 
 use crate::analytics_api::{CostOptimization, EfficiencyAnalysis, ResourceHog};
+use crate::diagnostics::{self, AppDetail, Overview};
 use crate::storage::HistoryProvider;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -44,12 +45,109 @@ pub struct DashboardQuery {
     // Query parameters for future use - currently unused
 }
 
+#[derive(Template)]
+#[template(path = "troubleshoot_overview.html")]
+struct TroubleshootOverviewTemplate {
+    o: Overview,
+}
+
+#[derive(Template)]
+#[template(path = "troubleshoot_app.html")]
+struct TroubleshootAppTemplate {
+    d: AppDetail,
+}
+
 pub fn dashboard_router() -> Router<HistoryProvider> {
     Router::new()
-        .route("/", get(optimize_view))
+        .route("/", get(troubleshoot_overview))
+        .route("/app/:app_id", get(troubleshoot_app))
+        .route(
+            "/api/v1/diagnostics/overview",
+            get(diagnostics_overview_json),
+        )
+        .route(
+            "/api/v1/diagnostics/applications/:app_id",
+            get(diagnostics_app_json),
+        )
         .route("/resources", get(resources_view))
         .route("/optimize", get(optimize_view))
         .route("/teams", get(teams_view))
+}
+
+fn render<T: Template>(template: T) -> Result<Html<String>, StatusCode> {
+    template.render().map(Html).map_err(|e| {
+        tracing::error!("Template render error: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// Fleet-wide troubleshooting overview (home page)
+pub async fn troubleshoot_overview(
+    State(provider): State<HistoryProvider>,
+) -> Result<Html<String>, StatusCode> {
+    let o = diagnostics::overview(&provider).await.map_err(|e| {
+        tracing::error!("Failed to build diagnostics overview: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    render(TroubleshootOverviewTemplate { o })
+}
+
+/// Per-application troubleshooting page
+pub async fn troubleshoot_app(
+    Path(app_id): Path<String>,
+    State(provider): State<HistoryProvider>,
+) -> Response {
+    match diagnostics::app_detail(&provider, &app_id).await {
+        Ok(Some(d)) => render(TroubleshootAppTemplate { d }).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Html(format!(
+                "<!DOCTYPE html><html><head><title>Not found · Spark Platform</title></head>\
+                 <body style=\"font-family:system-ui;margin:60px auto;max-width:560px;text-align:center\">\
+                 <h2>Application not found</h2><p>No events have been loaded for <code>{}</code>.</p>\
+                 <p><a href=\"/\">← Back to all applications</a></p></body></html>",
+                html_escape(&app_id)
+            )),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to build diagnostics for {}: {}", app_id, e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn diagnostics_overview_json(
+    State(provider): State<HistoryProvider>,
+) -> Result<Json<Overview>, StatusCode> {
+    diagnostics::overview(&provider)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            tracing::error!("Failed to build diagnostics overview: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+async fn diagnostics_app_json(
+    Path(app_id): Path<String>,
+    State(provider): State<HistoryProvider>,
+) -> Result<Json<AppDetail>, StatusCode> {
+    match diagnostics::app_detail(&provider, &app_id).await {
+        Ok(Some(d)) => Ok(Json(d)),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(e) => {
+            tracing::error!("Failed to build diagnostics for {}: {}", app_id, e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 pub async fn optimize_view(

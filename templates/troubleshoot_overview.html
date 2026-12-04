@@ -1,0 +1,236 @@
+{% extends "troubleshoot_base.html" %}
+
+{% block title %}Troubleshoot{% endblock %}
+{% block nav_overview %}active{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>Applications health</h1>
+        <div class="subtitle">Failures, bottlenecks and tuning problems detected across {{ o.total_apps }} Spark application{% if o.total_apps != 1 %}s{% endif %}.</div>
+    </div>
+</div>
+
+{% if o.total_apps == 0 %}
+<div class="card">
+    <div class="empty">
+        <h3>No applications found yet</h3>
+        <p>The server scans the configured log directory for Spark event logs every few seconds.</p>
+        <p style="margin-top:8px">Make sure your jobs set <code>spark.eventLog.enabled=true</code> and <code>spark.eventLog.dir</code> to the directory passed with <code>--log-directory</code>.</p>
+    </div>
+</div>
+{% else %}
+
+<div class="kpis">
+    <a class="kpi" href="#apps" data-filter-link="all">
+        <div class="label">Applications</div>
+        <div class="value">{{ o.total_apps }}</div>
+        <div class="sub">{{ o.total_tasks }} tasks run</div>
+    </a>
+    <a class="kpi {% if o.failed_apps > 0 %}critical{% endif %}" href="#apps" data-filter-link="failed">
+        <div class="label">Failed</div>
+        <div class="value">{{ o.failed_apps }}</div>
+        <div class="sub">apps with a failed job</div>
+    </a>
+    <a class="kpi {% if o.apps_with_issues > 0 %}warning{% endif %}" href="#apps" data-filter-link="issues">
+        <div class="label">Need attention</div>
+        <div class="value">{{ o.apps_with_issues }}</div>
+        <div class="sub">{{ o.critical_findings }} critical · {{ o.warning_findings }} warnings</div>
+    </a>
+    <a class="kpi ok" href="#apps" data-filter-link="healthy">
+        <div class="label">Healthy</div>
+        <div class="value">{{ o.healthy_apps }}</div>
+        <div class="sub">no problems detected</div>
+    </a>
+    <div class="kpi {% if o.total_failed_tasks > 0 %}critical{% endif %}">
+        <div class="label">Failed tasks</div>
+        <div class="value">{{ o.total_failed_tasks }}</div>
+        <div class="sub">retried work across all apps</div>
+    </div>
+    <div class="kpi">
+        <div class="label">Disk spill</div>
+        <div class="value">{{ o.total_spill_display }}</div>
+        <div class="sub">memory pressure indicator</div>
+    </div>
+</div>
+
+<div class="grid-2" style="margin-bottom:20px">
+    <section class="card">
+        <div class="card-head">
+            <h2>Needs attention <span class="hint">most severe first</span></h2>
+            {% if o.findings.len() > 8 %}<button class="btn" id="toggle-findings">Show all {{ o.findings.len() }}</button>{% endif %}
+        </div>
+        {% if o.findings.is_empty() %}
+        <div class="card-body">
+            <div class="all-good"><strong>All clear.</strong> No failures, skew, spill or GC problems detected.</div>
+        </div>
+        {% else %}
+        <ul class="finding-list" id="fleet-findings">
+            {% for f in o.findings %}
+            <li class="finding-row" {% if loop.index > 8 %}data-extra hidden{% endif %}>
+                <div><span class="pill {{ f.severity_css() }}">{{ f.severity_label() }}</span></div>
+                <div>
+                    <a class="t" href="/app/{{ f.app_id }}{{ f.anchor() }}">{{ f.title }}</a>
+                    <div class="e"><span class="tag">{{ f.category }}</span> <a href="/app/{{ f.app_id }}" class="muted">{{ f.app_name }}</a> · {{ f.evidence }}</div>
+                </div>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </section>
+
+    <section class="card">
+        <div class="card-head"><h2>Top failure reasons <span class="hint">grouped task errors</span></h2></div>
+        {% if o.failure_reasons.is_empty() %}
+        <div class="card-body">
+            <div class="all-good"><strong>No failed tasks.</strong> Every task completed on its first attempt.</div>
+        </div>
+        {% else %}
+        <ul class="finding-list">
+            {% for r in o.failure_reasons %}
+            <li class="finding-row" style="grid-template-columns: 64px 1fr">
+                <div class="num" style="text-align:left"><strong style="font-size:16px">{{ r.count }}</strong><div class="muted small">task{% if r.count != 1 %}s{% endif %}</div></div>
+                <div>
+                    <div class="t">{{ r.headline }}</div>
+                    <div class="e"><span class="tag">{{ r.reason }}</span> in {{ r.apps }} app{% if r.apps != 1 %}s{% endif %}</div>
+                    <div class="e" style="margin-top:3px">💡 {{ r.hint }}</div>
+                </div>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </section>
+</div>
+
+<section class="card" id="apps">
+    <div class="card-head">
+        <h2>Applications</h2>
+        <div class="toolbar">
+            <div class="chips" id="filters">
+                <button class="chip active" data-filter="all">All <span class="count">{{ o.total_apps }}</span></button>
+                <button class="chip" data-filter="failed">Failed <span class="count">{{ o.failed_apps }}</span></button>
+                <button class="chip" data-filter="issues">Needs attention <span class="count">{{ o.apps_with_issues }}</span></button>
+                <button class="chip" data-filter="incomplete">Incomplete <span class="count">{{ o.incomplete_apps }}</span></button>
+                <button class="chip" data-filter="healthy">Healthy <span class="count">{{ o.healthy_apps }}</span></button>
+            </div>
+            <input type="search" class="search" id="app-search" placeholder="Filter by name, ID or user…  ( / )" autocomplete="off">
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table class="sortable-table" id="apps-table">
+            <thead>
+                <tr>
+                    <th class="sortable" data-type="num">Health</th>
+                    <th class="sortable">Application</th>
+                    <th class="sortable">Status</th>
+                    <th class="sortable" data-type="num">Started</th>
+                    <th class="sortable num" data-type="num">Duration</th>
+                    <th class="sortable num" data-type="num">Jobs failed</th>
+                    <th class="sortable num" data-type="num">Tasks failed</th>
+                    <th class="sortable num" data-type="num" title="Share of task time spent in JVM garbage collection">GC</th>
+                    <th class="sortable num" data-type="num" title="Bytes spilled to disk because execution memory ran out">Spill</th>
+                    <th class="sortable num" data-type="num">Shuffle</th>
+                    <th>Top issue</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for a in o.apps %}
+                <tr data-href="/app/{{ a.app_id }}"
+                    data-status="{{ a.status }}" data-health="{{ a.health }}"
+                    data-search="{{ a.app_name|lower }} {{ a.app_id|lower }} {{ a.spark_app_id|lower }} {{ a.user|lower }}"
+                    class="row-{% if a.health == "ok" %}none{% else %}{{ a.health }}{% endif %}">
+                    <td data-sort="{{ a.health_rank() }}">
+                        <span class="pill {% if a.health == "ok" %}ok{% else %}{{ a.health }}{% endif %}">{{ a.health_label() }}</span>
+                    </td>
+                    <td>
+                        <a class="app-name" href="/app/{{ a.app_id }}">{{ a.app_name }}</a>
+                        <div class="app-id">{% if a.spark_app_id.is_empty() %}{{ a.app_id }}{% else %}{{ a.spark_app_id }}{% endif %}{% if !a.user.is_empty() %} · {{ a.user }}{% endif %}</div>
+                    </td>
+                    <td><span class="pill plain {{ a.status_css() }}">{{ a.status }}</span></td>
+                    <td data-sort="{{ a.start_ms }}" class="small">{{ a.start_display }}</td>
+                    <td class="num" data-sort="{{ a.duration_ms }}">{{ a.duration_display }}</td>
+                    <td class="num {% if a.jobs_failed > 0 %}cell-crit{% endif %}" data-sort="{{ a.jobs_failed }}">{{ a.jobs_failed }} <span class="muted">/ {{ a.jobs_total }}</span></td>
+                    <td class="num {% if a.tasks_failed > 0 %}cell-crit{% endif %}" data-sort="{{ a.tasks_failed }}">{{ a.tasks_failed }} <span class="muted">/ {{ a.tasks_total }}</span></td>
+                    <td class="num {% if a.gc_pct >= 10.0 %}cell-warn{% endif %}" data-sort="{{ a.gc_pct }}">{{ a.gc_display }}</td>
+                    <td class="num {% if a.spill_bytes > 0.0 %}cell-warn{% endif %}" data-sort="{{ a.spill_bytes }}">{{ a.spill_display }}</td>
+                    <td class="num" data-sort="{{ a.shuffle_read_bytes + a.shuffle_write_bytes }}">{{ a.shuffle_display }}</td>
+                    <td class="small">
+                        {% if a.top_issue.is_empty() %}<span class="muted">—</span>{% else %}{{ a.top_issue }}{% if a.critical_count + a.warning_count > 1 %} <span class="muted">+{{ a.critical_count + a.warning_count - 1 }} more</span>{% endif %}{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        <div class="empty" id="no-match" hidden>No applications match this filter.</div>
+    </div>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    const table = document.getElementById('apps-table');
+    if (!table) return;
+    const search = document.getElementById('app-search');
+    const chips = document.querySelectorAll('#filters .chip');
+    const noMatch = document.getElementById('no-match');
+    let filter = 'all';
+
+    const matches = (tr) => {
+        const st = tr.dataset.status, h = tr.dataset.health;
+        switch (filter) {
+            case 'failed': return st === 'Failed';
+            case 'issues': return h !== 'ok';
+            case 'incomplete': return st === 'Incomplete';
+            case 'healthy': return h === 'ok';
+            default: return true;
+        }
+    };
+    function apply() {
+        const q = search.value.trim().toLowerCase();
+        let shown = 0;
+        Array.from(table.tBodies[0].rows).forEach((tr) => {
+            const ok = matches(tr) && (!q || tr.dataset.search.includes(q));
+            tr.hidden = !ok;
+            if (ok) shown++;
+        });
+        noMatch.hidden = shown > 0;
+        const params = new URLSearchParams(location.search);
+        filter === 'all' ? params.delete('filter') : params.set('filter', filter);
+        q ? params.set('q', q) : params.delete('q');
+        const qs = params.toString();
+        history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
+    }
+    function setFilter(f) {
+        filter = f;
+        chips.forEach(c => c.classList.toggle('active', c.dataset.filter === f));
+        apply();
+    }
+    chips.forEach(c => c.addEventListener('click', () => setFilter(c.dataset.filter)));
+    document.querySelectorAll('[data-filter-link]').forEach(a =>
+        a.addEventListener('click', () => setFilter(a.dataset.filterLink)));
+    search.addEventListener('input', apply);
+    document.addEventListener('keydown', (e) => {
+        if (e.key === '/' && document.activeElement !== search) { e.preventDefault(); search.focus(); }
+        if (e.key === 'Escape' && document.activeElement === search) { search.value = ''; apply(); search.blur(); }
+    });
+
+    // Restore state from the URL so filtered views can be shared
+    const params = new URLSearchParams(location.search);
+    if (params.get('q')) search.value = params.get('q');
+    setFilter(params.get('filter') || 'all');
+
+    const toggle = document.getElementById('toggle-findings');
+    if (toggle) {
+        const label = toggle.textContent;
+        toggle.addEventListener('click', () => {
+            const extra = document.querySelectorAll('#fleet-findings [data-extra]');
+            const showing = !extra[0].hidden;
+            extra.forEach(li => li.hidden = showing);
+            toggle.textContent = showing ? label : 'Show fewer';
+        });
+    }
+})();
+</script>
+{% endblock %}

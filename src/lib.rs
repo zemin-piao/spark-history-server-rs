@@ -3,6 +3,7 @@ pub mod api;
 pub mod circuit_breaker;
 pub mod config;
 pub mod dashboard;
+pub mod diagnostics;
 pub mod event_processor;
 pub mod hdfs_reader;
 pub mod metadata_store;

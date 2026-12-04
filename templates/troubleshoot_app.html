@@ -1,0 +1,341 @@
+{% extends "troubleshoot_base.html" %}
+
+{% block title %}{{ d.summary.app_name }}{% endblock %}
+{% block nav_overview %}active{% endblock %}
+
+{% block extra_css %}
+.section-nav {
+    position: sticky; top: 52px; z-index: 40; background: var(--bg);
+    display: flex; gap: 4px; padding: 8px 0; margin: -8px 0 12px; border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+}
+.section-nav a { padding: 5px 12px; border-radius: 6px; color: var(--text-2); font-weight: 500; white-space: nowrap; }
+.section-nav a:hover { background: #e9ecef; text-decoration: none; color: var(--text); }
+.section-nav .badge { font-size: 11px; font-weight: 700; border-radius: 999px; padding: 0 6px; margin-left: 4px; background: #e3e6ea; color: var(--text-2); }
+.section-nav .badge.critical { background: var(--critical); color: #fff; }
+.section-nav .badge.warning { background: #e69500; color: #fff; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--text-2); font-size: 13px; margin-top: 6px; }
+.meta b { color: var(--text); font-weight: 600; }
+.title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* Timeline */
+.timeline { padding: 12px 18px 16px; }
+.tl-axis { display: flex; justify-content: space-between; color: var(--text-3); font-size: 11px; margin-left: 150px; padding-bottom: 4px; border-bottom: 1px dashed var(--border); margin-bottom: 6px; }
+.tl-row { display: flex; align-items: center; height: 22px; cursor: pointer; border-radius: 4px; }
+.tl-row:hover { background: #f4f6f8; }
+.tl-label { width: 150px; flex-shrink: 0; font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 8px; }
+.tl-track { position: relative; flex: 1; height: 14px; }
+.tl-bar { position: absolute; top: 0; height: 14px; border-radius: 3px; background: #8fb3e8; min-width: 3px; }
+.tl-bar.critical { background: var(--critical); }
+.tl-bar.warning { background: #f0a020; }
+.tl-bar.info { background: var(--info); }
+.tl-bar span { position: absolute; left: calc(100% + 6px); top: -2px; font-size: 11px; color: var(--text-3); white-space: nowrap; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-2); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+
+.share { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
+.share-bar { width: 46px; height: 6px; background: #eef0f2; border-radius: 3px; overflow: hidden; }
+.share-bar > i { display: block; height: 100%; background: var(--primary); }
+.stage-name { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.config-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 0 24px; }
+.config-grid div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid #eef0f2; }
+.config-grid code { color: var(--text-2); }
+.config-grid b { font-family: var(--mono); font-size: 12.5px; font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+.error-msg { font-family: var(--mono); font-size: 12px; color: var(--critical); overflow-wrap: anywhere; }
+{% endblock %}
+
+{% block content %}
+
+<div class="crumbs"><a href="/">Applications</a> / {{ d.summary.app_name }}</div>
+<div class="page-head">
+    <div>
+        <div class="title-row">
+            <h1>{{ d.summary.app_name }}</h1>
+            <span class="pill {{ d.summary.status_css() }}">{{ d.summary.status }}</span>
+            {% if d.summary.health != "ok" %}<span class="pill plain {{ d.summary.health }}">{{ d.summary.critical_count }} critical · {{ d.summary.warning_count }} warning{% if d.summary.warning_count != 1 %}s{% endif %}</span>{% else %}<span class="pill plain ok">No problems detected</span>{% endif %}
+        </div>
+        <div class="meta">
+            <span>ID <b class="mono">{% if d.summary.spark_app_id.is_empty() %}{{ d.summary.app_id }}{% else %}{{ d.summary.spark_app_id }}{% endif %}</b></span>
+            {% if !d.summary.user.is_empty() %}<span>User <b>{{ d.summary.user }}</b></span>{% endif %}
+            {% if !d.summary.spark_version.is_empty() %}<span>Spark <b>{{ d.summary.spark_version }}</b></span>{% endif %}
+            <span>Started <b>{{ d.summary.start_display }}</b></span>
+            <span>Duration <b>{{ d.summary.duration_display }}</b></span>
+        </div>
+    </div>
+    <a class="btn" href="/api/v1/diagnostics/applications/{{ d.summary.app_id }}" target="_blank">JSON</a>
+</div>
+
+<nav class="section-nav">
+    <a href="#diagnosis">Diagnosis{% if d.summary.critical_count > 0 %}<span class="badge critical">{{ d.summary.critical_count }}</span>{% else if d.summary.warning_count > 0 %}<span class="badge warning">{{ d.summary.warning_count }}</span>{% endif %}</a>
+    <a href="#timeline">Timeline</a>
+    <a href="#stages">Stages<span class="badge">{{ d.stages.len() }}</span></a>
+    <a href="#failures">Failures{% if d.summary.tasks_failed + d.summary.jobs_failed + d.summary.stages_failed > 0 %}<span class="badge critical">{{ d.summary.tasks_failed + d.summary.jobs_failed + d.summary.stages_failed }}</span>{% endif %}</a>
+    <a href="#executors">Executors{% if d.summary.executors_lost > 0 %}<span class="badge critical">{{ d.summary.executors_lost }} lost</span>{% else %}<span class="badge">{{ d.executors.len() }}</span>{% endif %}</a>
+    {% if !d.config.is_empty() %}<a href="#config">Config</a>{% endif %}
+</nav>
+
+<div class="kpis">
+    <div class="kpi {% if d.summary.jobs_failed > 0 %}critical{% endif %}"><div class="label">Jobs</div><div class="value">{{ d.summary.jobs_total }}</div><div class="sub">{{ d.summary.jobs_failed }} failed</div></div>
+    <div class="kpi {% if d.summary.stages_failed > 0 %}critical{% endif %}"><div class="label">Stages</div><div class="value">{{ d.summary.stages_total }}</div><div class="sub">{{ d.summary.stages_failed }} failed</div></div>
+    <div class="kpi {% if d.summary.tasks_failed > 0 %}critical{% endif %}"><div class="label">Tasks</div><div class="value">{{ d.summary.tasks_total }}</div><div class="sub">{{ d.summary.tasks_failed }} failed</div></div>
+    <div class="kpi {% if d.summary.executors_lost > 0 %}critical{% endif %}"><div class="label">Executors</div><div class="value">{{ d.summary.executors_added }}</div><div class="sub">{{ d.summary.executors_lost }} lost</div></div>
+    <div class="kpi {% if d.summary.gc_pct >= 10.0 %}warning{% endif %}"><div class="label">GC time</div><div class="value">{{ d.summary.gc_display }}</div><div class="sub">of task time</div></div>
+    <div class="kpi {% if d.summary.spill_bytes > 0.0 %}warning{% endif %}"><div class="label">Disk spill</div><div class="value">{{ d.summary.spill_display }}</div><div class="sub">memory pressure</div></div>
+    <div class="kpi"><div class="label">Shuffle</div><div class="value">{{ d.summary.shuffle_display }}</div><div class="sub">read + write</div></div>
+    <div class="kpi"><div class="label">Input</div><div class="value">{{ d.summary.input_display }}</div><div class="sub">bytes read</div></div>
+</div>
+
+<!-- ================= Diagnosis ================= -->
+<section class="card" id="diagnosis">
+    <div class="card-head"><h2>Diagnosis <span class="hint">what is wrong, why it matters, and what to try</span></h2></div>
+    <div class="card-body">
+        {% if d.findings.is_empty() %}
+        <div class="all-good"><strong>No problems detected.</strong> No failures, data skew, disk spill, GC pressure or lost executors in this application.</div>
+        {% else %}
+        {% for f in d.findings %}
+        <article class="finding {{ f.severity_css() }}">
+            <div class="finding-top">
+                <div>
+                    <div class="finding-title">{{ f.title }}</div>
+                    <div class="finding-meta"><span class="tag {{ f.severity_css() }}">{{ f.severity_label() }}</span> <span class="tag">{{ f.category }}</span>{% if f.stage_id.is_some() %} <a href="{{ f.anchor() }}" class="jump" data-target="{{ f.anchor() }}">Go to {{ f.stage_label() }} →</a>{% endif %}</div>
+                    <div class="finding-evidence">{{ f.evidence }}</div>
+                </div>
+            </div>
+            <details {% if f.severity_css() == "critical" %}open{% endif %}>
+                <summary>Why it matters &amp; how to fix</summary>
+                <dl class="fix">
+                    <dt>What's happening</dt><dd>{{ f.explanation }}</dd>
+                    <dt>Try this</dt><dd>{{ f.recommendation }}</dd>
+                </dl>
+            </details>
+        </article>
+        {% endfor %}
+        {% endif %}
+    </div>
+</section>
+
+<!-- ================= Timeline ================= -->
+<section class="card" id="timeline">
+    <div class="card-head">
+        <h2>Where the time went <span class="hint">stage timeline · click a bar for details</span></h2>
+        <div class="legend">
+            <span><i style="background:#8fb3e8"></i>Normal</span>
+            <span><i style="background:var(--info)"></i>Bottleneck</span>
+            <span><i style="background:#f0a020"></i>Warning</span>
+            <span><i style="background:var(--critical)"></i>Critical</span>
+        </div>
+    </div>
+    {% if d.stages.is_empty() %}
+    <div class="empty">No stages recorded for this application.</div>
+    {% else %}
+    <div class="timeline">
+        <div class="tl-axis"><span>0</span><span>{{ d.summary.duration_display }}</span></div>
+        {% for st in d.stages %}
+        <div class="tl-row jump" data-target="#stage-{{ st.stage_id }}" title="Stage {{ st.stage_id }} · {{ st.name }} · {{ st.duration_display }} · {{ st.tasks_run }} tasks{% if !st.flags.is_empty() %} · {{ st.flags.join(", ") }}{% endif %}">
+            <div class="tl-label">Stage {{ st.stage_id }}{% if st.attempt > 0 %} (retry {{ st.attempt }}){% endif %}</div>
+            <div class="tl-track">
+                <div class="tl-bar {{ st.flag }}" style="left: {{ "{:.2}"|format(st.timeline_left_pct) }}%; width: {{ "{:.2}"|format(st.timeline_width_pct) }}%"><span>{{ st.duration_display }}</span></div>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+</section>
+
+<!-- ================= Stages ================= -->
+<section class="card" id="stages">
+    <div class="card-head">
+        <h2>Stages <span class="hint">sort any column · highlighted cells exceed thresholds</span></h2>
+        <label class="small" style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="only-flagged"> Only stages with problems</label>
+    </div>
+    <div class="table-wrap">
+        <table class="sortable-table" id="stages-table">
+            <thead>
+                <tr>
+                    <th class="sortable" data-type="num">Stage</th>
+                    <th class="sortable">Name</th>
+                    <th class="sortable">Status</th>
+                    <th class="sortable num" data-type="num">Duration</th>
+                    <th class="sortable num" data-type="num" title="Share of the application's wall-clock time">% of app</th>
+                    <th class="sortable num" data-type="num">Tasks</th>
+                    <th class="sortable num" data-type="num">Median task</th>
+                    <th class="sortable num" data-type="num">Max task</th>
+                    <th class="sortable num" data-type="num" title="Slowest task ÷ median task. High values mean data skew or stragglers.">Skew</th>
+                    <th class="sortable num" data-type="num" title="JVM garbage collection time ÷ task run time">GC</th>
+                    <th class="sortable num" data-type="num" title="Bytes spilled to disk">Spill</th>
+                    <th class="sortable num" data-type="num">Shuffle read</th>
+                    <th class="sortable num" data-type="num">Shuffle write</th>
+                    <th class="sortable num" data-type="num">Input</th>
+                    <th>Problems</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for st in d.stages %}
+                <tr id="stage-{{ st.stage_id }}" class="{% if !st.flag.is_empty() %}row-{{ st.flag }}{% endif %}" data-flagged="{% if st.flags.is_empty() %}0{% else %}1{% endif %}">
+                    <td class="num" data-sort="{{ st.stage_id }}" style="text-align:left"><strong>{{ st.stage_id }}</strong>{% if st.attempt > 0 %}<span class="muted small">.{{ st.attempt }}</span>{% endif %}</td>
+                    <td><div class="stage-name" title="{{ st.name }}">{{ st.name }}</div>
+                        {% if !st.failure_reason.is_empty() %}<details><summary class="small" style="color:var(--critical);cursor:pointer">Failure reason</summary><pre class="trace">{{ st.failure_reason }}</pre></details>{% endif %}
+                    </td>
+                    <td><span class="pill plain {{ st.status_css() }}">{{ st.status }}</span></td>
+                    <td class="num" data-sort="{{ st.duration_ms }}">{{ st.duration_display }}</td>
+                    <td class="num" data-sort="{{ st.share_of_app_pct }}"><div class="share"><span>{{ "{:.0}"|format(st.share_of_app_pct) }}%</span><span class="share-bar"><i style="width: {{ "{:.0}"|format(st.share_of_app_pct) }}%"></i></span></div></td>
+                    <td class="num" data-sort="{{ st.tasks_run }}">{{ st.tasks_run }}{% if st.tasks_failed > 0 %} <span class="cell-crit">({{ st.tasks_failed }} failed)</span>{% endif %}{% if st.tasks_killed > 0 %} <span class="muted">({{ st.tasks_killed }} killed)</span>{% endif %}</td>
+                    <td class="num" data-sort="{{ st.task_median_ms }}">{{ st.median_display }}</td>
+                    <td class="num" data-sort="{{ st.task_max_ms }}">{{ st.max_display }}</td>
+                    <td class="num {% if st.skew_ratio >= 10.0 %}cell-crit{% else if st.skew_ratio >= 3.0 %}cell-warn{% endif %}" data-sort="{{ st.skew_ratio }}">{{ st.skew_display }}</td>
+                    <td class="num {% if st.gc_pct >= 25.0 %}cell-crit{% else if st.gc_pct >= 10.0 %}cell-warn{% endif %}" data-sort="{{ st.gc_pct }}">{{ st.gc_display }}</td>
+                    <td class="num {% if st.spill_disk_bytes > 0.0 %}cell-warn{% endif %}" data-sort="{{ st.spill_disk_bytes }}">{{ st.spill_display }}</td>
+                    <td class="num" data-sort="{{ st.shuffle_read_bytes }}">{{ st.shuffle_read_display }}</td>
+                    <td class="num" data-sort="{{ st.shuffle_write_bytes }}">{{ st.shuffle_write_display }}</td>
+                    <td class="num" data-sort="{{ st.input_bytes }}">{{ st.input_display }}</td>
+                    <td>{% for flag in st.flags %}<span class="tag {{ st.flag }}">{{ flag }}</span>{% endfor %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        <div class="empty" id="no-flagged" hidden>No stages with problems. 🎉</div>
+    </div>
+</section>
+
+<!-- ================= Failures ================= -->
+<section class="card" id="failures">
+    <div class="card-head"><h2>Failures <span class="hint">failed jobs and task errors grouped by root cause</span></h2></div>
+    <div class="card-body stack-20">
+        {% if d.summary.jobs_failed == 0 && d.task_failures.is_empty() %}
+        <div class="all-good"><strong>No failures.</strong> All jobs succeeded and no task had to be retried.</div>
+        {% endif %}
+
+        {% if d.summary.jobs_failed > 0 %}
+        <div>
+            <h3 style="font-size:13px;margin-bottom:8px">Failed jobs</h3>
+            <div class="table-wrap" style="border:1px solid var(--border);border-radius:6px">
+            <table>
+                <thead><tr><th>Job</th><th>Stages</th><th class="num">Duration</th><th>Error</th></tr></thead>
+                <tbody>
+                {% for j in d.jobs %}{% if j.failed() %}
+                <tr class="row-critical">
+                    <td><strong>{{ j.job_id }}</strong></td>
+                    <td class="small">{{ j.stage_ids }}</td>
+                    <td class="num">{{ j.duration_display }}</td>
+                    <td><div class="error-msg">{{ j.error_headline() }}</div>
+                        {% if j.error.len() > j.error_headline().len() %}<details><summary class="small" style="cursor:pointer;color:var(--primary)">Full message</summary><pre class="trace">{{ j.error }}</pre></details>{% endif %}
+                    </td>
+                </tr>
+                {% endif %}{% endfor %}
+                </tbody>
+            </table>
+            </div>
+        </div>
+        {% endif %}
+
+        {% if !d.task_failures.is_empty() %}
+        <div>
+            <h3 style="font-size:13px;margin-bottom:8px">Task failures by cause</h3>
+            {% for g in d.task_failures %}
+            <article class="finding {{ g.reason_css() }}">
+                <div class="finding-top">
+                    <div>
+                        <div class="finding-title">{{ g.headline() }}</div>
+                        <div class="finding-meta"><span class="tag">{{ g.reason }}</span> stages {{ g.stages }}{% if !g.executors.is_empty() %} · executors {{ g.executors }}{% endif %}</div>
+                    </div>
+                    <span class="pill plain {{ g.reason_css() }}">{{ g.count }}×</span>
+                </div>
+                <div class="finding-evidence">💡 {{ g.hint }}</div>
+                {% if !g.stack_trace.is_empty() %}
+                <details><summary>Stack trace</summary><pre class="trace">{{ g.stack_trace }}</pre></details>
+                {% else if g.message.len() > g.headline().len() %}
+                <details><summary>Full message</summary><pre class="trace">{{ g.message }}</pre></details>
+                {% endif %}
+            </article>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+</section>
+
+<!-- ================= Executors ================= -->
+<section class="card" id="executors">
+    <div class="card-head"><h2>Executors <span class="hint">lost executors and failing hosts first</span></h2></div>
+    {% if d.executors.is_empty() %}
+    <div class="empty">No executor events recorded.</div>
+    {% else %}
+    <div class="table-wrap">
+        <table class="sortable-table">
+            <thead>
+                <tr>
+                    <th class="sortable">Executor</th>
+                    <th class="sortable">Host</th>
+                    <th class="sortable num" data-type="num">Cores</th>
+                    <th class="sortable num" data-type="num">Tasks</th>
+                    <th class="sortable num" data-type="num">Failed</th>
+                    <th class="sortable num" data-type="num">Task time</th>
+                    <th class="sortable num" data-type="num">GC</th>
+                    <th>Removed</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for e in d.executors %}
+                <tr class="{% if e.lost %}row-critical{% else if e.failed_tasks > 0 %}row-warning{% endif %}">
+                    <td class="mono">{{ e.executor_id }}</td>
+                    <td class="small">{{ e.host }}</td>
+                    <td class="num">{{ e.cores }}</td>
+                    <td class="num">{{ e.tasks }}</td>
+                    <td class="num {% if e.failed_tasks > 0 %}cell-crit{% endif %}">{{ e.failed_tasks }}</td>
+                    <td class="num" data-sort="{{ e.run_ms }}">{{ e.run_display }}</td>
+                    <td class="num">{{ e.gc_display }}</td>
+                    <td class="small">{% if e.lost %}<span class="pill plain critical">Lost</span> {% endif %}<span class="{% if e.lost %}error-msg{% else %}muted{% endif %}">{{ e.removed_reason }}</span></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</section>
+
+{% if !d.config.is_empty() %}
+<!-- ================= Config ================= -->
+<section class="card" id="config">
+    <div class="card-head"><h2>Key configuration <span class="hint">settings referenced by the recommendations above</span></h2></div>
+    <div class="card-body">
+        <div class="config-grid">
+            {% for c in d.config %}<div><code>{{ c.key }}</code><b>{{ c.value }}</b></div>{% endfor %}
+        </div>
+    </div>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+    // Jump to a stage row and flash it
+    function focusTarget(sel) {
+        const el = document.querySelector(sel);
+        if (!el) return;
+        const only = document.getElementById('only-flagged');
+        if (el.hidden && only) { only.checked = false; only.dispatchEvent(new Event('change')); }
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.remove('highlight'); void el.offsetWidth; el.classList.add('highlight');
+        history.replaceState(null, '', sel);
+    }
+    document.querySelectorAll('.jump').forEach(el => el.addEventListener('click', (e) => {
+        e.preventDefault(); focusTarget(el.dataset.target);
+    }));
+    if (location.hash.startsWith('#stage-')) setTimeout(() => focusTarget(location.hash), 100);
+
+    // Only-flagged filter
+    const only = document.getElementById('only-flagged');
+    const table = document.getElementById('stages-table');
+    if (only && table) {
+        only.addEventListener('change', () => {
+            let shown = 0;
+            Array.from(table.tBodies[0].rows).forEach(r => {
+                r.hidden = only.checked && r.dataset.flagged !== '1';
+                if (!r.hidden) shown++;
+            });
+            document.getElementById('no-flagged').hidden = shown > 0;
+        });
+    }
+})();
+</script>
+{% endblock %}
