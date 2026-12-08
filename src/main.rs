@@ -384,6 +384,9 @@ async fn scan_and_process_events(
         }
     };
 
+    // Collect (file path, app id) pairs. Plain event log files sit directly in the log
+    // directory; Spark 3 rolling event logs live in `eventlog_v2_<app id>/events_N_<app id>`.
+    let mut candidates: Vec<(std::path::PathBuf, String)> = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -394,24 +397,45 @@ async fn scan_and_process_events(
         };
 
         let path = entry.path();
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
 
-        // Skip if it's a directory or already processed
-        if path.is_dir() || processed_files.contains(&path.to_string_lossy().to_string()) {
+        // Skip hidden files
+        if file_name.starts_with('.') {
             continue;
         }
 
-        // Skip hidden files and non-event files
-        if let Some(file_name) = path.file_name() {
-            let file_name_str = file_name.to_string_lossy();
-            if file_name_str.starts_with('.') {
-                continue;
+        if path.is_dir() {
+            if let Some(app_id) = file_name.strip_prefix("eventlog_v2_") {
+                if let Ok(files) = fs::read_dir(&path) {
+                    let mut parts: Vec<std::path::PathBuf> = files
+                        .filter_map(|f| f.ok().map(|f| f.path()))
+                        .filter(|p| {
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().starts_with("events_"))
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    parts.sort();
+                    candidates.extend(parts.into_iter().map(|p| (p, app_id.to_string())));
+                }
             }
+            continue;
         }
 
+        candidates.push((path, file_name));
+    }
+
+    for (path, app_id) in candidates {
         let file_path = path.to_string_lossy().to_string();
+        if processed_files.contains(&file_path) {
+            continue;
+        }
         info!("Processing event file: {}", file_path);
 
-        match process_event_file(&file_path, provider, event_id_counter).await {
+        match process_event_file(&file_path, &app_id, provider, event_id_counter).await {
             Ok(events_count) => {
                 processed_files.insert(file_path.clone());
                 total_events_processed += events_count;
@@ -432,6 +456,7 @@ async fn scan_and_process_events(
 /// Process a single event file and insert events into DuckDB
 async fn process_event_file(
     file_path: &str,
+    app_id: &str,
     provider: &storage::HistoryProvider,
     event_id_counter: &mut i64,
 ) -> Result<usize> {
@@ -445,13 +470,6 @@ async fn process_event_file(
 
     let mut events = Vec::new();
 
-    // Extract app_id from filename (e.g., "app-20241201-160000-hog" from the filename)
-    let app_id = std::path::Path::new(file_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -461,17 +479,15 @@ async fn process_event_file(
         }
 
         match serde_json::from_str::<Value>(trimmed) {
-            Ok(json_event) => {
-                match SparkEvent::from_json(&json_event, &app_id, *event_id_counter) {
-                    Ok(spark_event) => {
-                        events.push(spark_event);
-                        *event_id_counter += 1;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to parse event from {}: {}", file_path, e);
-                    }
+            Ok(json_event) => match SparkEvent::from_json(&json_event, app_id, *event_id_counter) {
+                Ok(spark_event) => {
+                    events.push(spark_event);
+                    *event_id_counter += 1;
                 }
-            }
+                Err(e) => {
+                    tracing::warn!("Failed to parse event from {}: {}", file_path, e);
+                }
+            },
             Err(e) => {
                 tracing::warn!("Failed to parse JSON from {}: {}", file_path, e);
             }
